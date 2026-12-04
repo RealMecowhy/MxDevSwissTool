@@ -6941,6 +6941,17 @@ console.log('\nOne parser (shared parser vs the pre-v1.69 Log Viewer parser)');
     '2026-08-10T13:30:21.100000 ' + C + '   container unhealthy, restarting',
     '2026-08-10T13:30:21.200000 ' + C + '   "program exited" program=runtime'
   ].join('\n'));
+  {
+    // The old viewer read "oom" anywhere in a word, so these are checked against the levels
+    // the lines say, not against it.
+    const levels = lvEntries([
+      '2026-08-10T13:30:21.000000 ' + C + '   Calculated JVM Memory Configuration: -XX:ReservedCodeCacheSize=240M -Xss1M (Total Memory: 8G, Thread Count: 250, Loaded Class Count: 17018, Headroom: 0%)',
+      '2026-08-10T13:30:21.100000 ' + C + '   container OOMKilled, restarting',
+      '2026-08-10T13:30:21.200000 ' + C + '   oom-killer invoked on the runtime',
+      '2026-08-10T13:30:21.300000 ' + C + '   Using a 4G room for the heap'
+    ].join('\n')).map(e => e.level).join(' ');
+    eq('supervisor lines: "oom" is an error word only at the start of a word (Headroom is no error)', levels, 'INFO ERROR ERROR INFO');
+  }
   agree('a timestamped line without a [source] is a Platform record', [
     '2026-08-10 13:30:21.000 buildpack: staging complete',
     '2026-08-10T13:30:22Z Exception while staging'

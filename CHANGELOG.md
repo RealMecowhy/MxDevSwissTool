@@ -14,6 +14,19 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **A Mendix Cloud start is no longer an error in the log tools.** A container
+  line without a level is read as an error when it holds an error word, and "oom"
+  counted even inside a word, so the buildpack's "Calculated JVM Memory
+  Configuration … Headroom: 0%" line, written at every start, became an ERROR
+  record. "oom" now counts only at the start of a word (`OOM`, `OOMKilled`,
+  `oom-killer`).
+
+---
+
 ## v1.76.0 — 2026-10-18
 
 *This release also carries v1.75.0, v1.74.0 and v1.73.0 below, which were not
