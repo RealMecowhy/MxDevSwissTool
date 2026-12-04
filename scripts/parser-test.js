@@ -4597,6 +4597,18 @@ eq('hour derivation: nginx access-log timestamp format', global.nginxDeriveHourS
 eq('hour derivation: ISO/Mendix-style timestamp format', global.nginxDeriveHourStr('2026-07-24T10:15:23'), '2026-07-24 10');
 eq('hour derivation: unrecognized format falls back to a 13-char slice, not a crash', global.nginxDeriveHourStr('unrecognized-format-string'), 'unrecognized-'.slice(0, 13));
 
+// The default "main" format of Nginx ends with "$http_x_forwarded_for", not with a response time.
+const nxMain = function (tail) { return global.nginxParseLine('10.0.0.2 - - [24/Jul/2026:10:15:23 +0000] "GET /api/orders HTTP/1.1" 200 1234 "-" "Mozilla/5.0" ' + tail); };
+eq('main format: a forwarded IPv4 address is no response time', nxMain('"203.0.113.5"').time, 0);
+eq('main format: nor is a forwarded IPv6 address', nxMain('"2001:db8::7"').time, 0);
+eq('main format: the client is the forwarded address, not the proxy', nxMain('"203.0.113.5"').ip, '203.0.113.5');
+eq('main format: of a chain of proxies, the first address', nxMain('"203.0.113.6, 10.0.0.9"').ip, '203.0.113.6');
+eq('main format: IPv6 forwarded', nxMain('"2001:db8::7"').ip, '2001:db8::7');
+eq('main format: nothing forwarded keeps the address of the line', nxMain('"-"').ip, '10.0.0.2');
+eq('$request_time after the user agent is still read', nxMain('0.250').time, 0.25);
+eq('quoted too', nxMain('"0.250"').time, 0.25);
+eq('the combined format without either is unchanged', JSON.stringify([nxMain('').ip, nxMain('').time, nxMain('').userAgent]), JSON.stringify(['10.0.0.2', 0, 'Mozilla/5.0']));
+
 ok('worker threshold: matches the 2 MB convention shared with LQE/MFT/WSRE', global.NGINX_WORKER_THRESHOLD === 2 * 1024 * 1024);
 
 // ── 404 classification (nginxClassifyTraffic) ────────────────────────────────

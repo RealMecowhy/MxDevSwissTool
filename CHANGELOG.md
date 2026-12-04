@@ -14,6 +14,20 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **The Nginx Log Analyzer reads the default `main` format of Nginx.** That
+  format ends with `"$http_x_forwarded_for"`, and the analyzer took the digits
+  and dots of the address there for a response time: `10.1.2.3` became 10.1
+  seconds, so the slowest URLs and their p95 were made up. A response time is
+  now only one number that fills the field. Behind a proxy the first forwarded
+  address is the client, as in the router log of Mendix Cloud, so the unique
+  IPs per URL and the sources of 404 scans count clients, not the proxy.
+
+---
+
 ## v1.76.0 — 2026-10-18
 
 *This release also carries v1.75.0, v1.74.0 and v1.73.0 below, which were not
