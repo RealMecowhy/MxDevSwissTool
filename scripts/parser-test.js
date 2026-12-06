@@ -273,6 +273,24 @@ eq('dataplane body is the message', r.records[0].message, 'Application started')
 eq('Studio Pro CSV is still detected as csv',
   parser.detectFormat('Type,TimeStamp,LogNode,Message\nINFO,07/11/2026 21:21:29,Core,hi'), 'csv');
 
+// An error log of Nginx sits next to the Mendix log on a server on premises. Read as CSV, its
+// ", client: " and ", server: " fields became the timestamp and the log node of a record.
+const nginxErrorLog =
+  '2026/11/23 09:00:00 [error] 1234#1234: *5 connect() failed (111: Connection refused) while connecting to upstream, ' +
+  'client: 203.0.113.5, server: shop.example.test, request: "GET / HTTP/1.1", upstream: "http://10.0.0.7:8080/", host: "shop.example.test"\n' +
+  '2026/11/23 09:01:00 [warn] 1234#1234: *6 an upstream response is buffered to a temporary file /var/cache/nginx/1 while reading upstream, ' +
+  'client: 203.0.113.6, server: shop.example.test\n\n';
+eq('an error log of Nginx is detected as such', parser.detectFormat(nginxErrorLog), 'nginx-error');
+const nginxParsed = parser.parse(nginxErrorLog);
+eq('…its format is said', nginxParsed.format, 'nginx-error');
+eq('…it gives no record, so no client address lands in a field', nginxParsed.records.length, 0);
+eq('…and every line with content is skipped', nginxParsed.skipped, 2);
+eq('…also after blank lines', parser.detectFormat('\n\n' + nginxErrorLog), 'nginx-error');
+eq('a Studio Pro CSV is still csv when a line of Nginx follows its header',
+  parser.detectFormat('Type,TimeStamp,LogNode,Message\n' + nginxErrorLog), 'csv');
+eq('a live log is still live',
+  parser.detectFormat('2026-11-23T09:00:00.000000 [runtime-container/a1]   INFO - Core: Mendix Runtime successfully started\n'), 'live');
+
 // ── Reference files (local only; skipped on a clean checkout) ────────────────
 console.log('\nReference files (local only)');
 function firstExisting(candidates) {

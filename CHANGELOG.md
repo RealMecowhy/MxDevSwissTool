@@ -14,6 +14,20 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **An error log of Nginx is no longer read as a Mendix log.** A server on
+  premises keeps it next to the Mendix log. The shared log parser fell back to
+  CSV for it, so the `client:` and `server:` fields of each line became the
+  timestamp and the log node of a record. The parser now detects it as
+  `nginx-error` and gives no record. The Log Viewer says which tool reads it:
+  the Error tab of the Nginx Log Analyzer. The Log Query Extractor says the same
+  instead of counting skipped rows.
+
+---
+
 ## v1.76.0 — 2026-10-18
 
 *This release also carries v1.75.0, v1.74.0 and v1.73.0 below, which were not
