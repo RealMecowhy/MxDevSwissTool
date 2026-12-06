@@ -287,9 +287,12 @@ function logParseContent(text, filename, parsed) {
   }
 
   if (entries.length === 0) {
+    // An error log of Nginx sits next to the Mendix log on a server on premises; say which tool reads it.
+    const why = res.format === 'nginx-error'
+      ? window.escHtml(filename) + ' is an error log of Nginx, not a Mendix log. The Nginx Log Analyzer reads it, on its Error tab.'
+      : 'Could not parse any log entries from this file. Ensure the file is a plain text Mendix log.';
     document.getElementById('log-virtual-list').innerHTML =
-      '<div style="padding:var(--sp-8);text-align:center;color:var(--danger)">Could not parse any log entries from this file. ' +
-      'Ensure the file is a plain text Mendix log.</div>';
+      '<div style="padding:var(--sp-8);text-align:center;color:var(--danger)">' + why + '</div>';
     document.getElementById('log-virtual-list').style.display = 'block';
     document.getElementById('log-empty-state').style.display  = 'none';
     return res;

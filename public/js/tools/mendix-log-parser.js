@@ -62,6 +62,10 @@
     // None of the three can be talked into emitting the native Mendix shape, so the
     // envelope is stripped here and the body is parsed on its own.
     var GRAFANA_TXT = /^(\d{13,})\t(\d{4}-\d{2}-\d{2}T[^\t]*)\t([\s\S]*)$/;
+    // The error log of Nginx ("2026/11/23 09:00:00 [error] 12#12: *3 ..."), which a server
+    // on premises keeps next to the Mendix log. Read as CSV, its ", client: " and ", server: "
+    // fields became the timestamp and the log node; the Nginx Log Analyzer reads it.
+    var NGINX_ERROR = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} \[\w+\] \d+#\d+: /;
     // The collector strips the Mendix timestamp prefix before shipping to Loki, so the
     // body starts at the level and the time comes from the column: "WARNING - TaskQueue: …"
     // or java.util.logging's "INFO: MENDIX-LOGGING-HEARTBEAT: …".
@@ -204,6 +208,7 @@
         seen++;
         if (line.indexOf('Type,TimeStamp,LogNode,Message') === 0 ||
             line.indexOf('"Type","TimeStamp","LogNode","Message"') === 0) return 'csv';
+        if (seen === 1 && NGINX_ERROR.test(line)) return 'nginx-error';
         if (seen === 1 && isGrafanaCsvHeader(line)) return 'grafana-csv';
         if (GRAFANA_TXT.test(line)) return 'grafana-txt';
         if (liveRecord(line)) return 'live';
@@ -472,11 +477,21 @@
       return { records: records, skipped: skipped };
     }
 
+    // A format that is not a Mendix log: no record, and every line with content skipped.
+    function notMendix(text) {
+      var skipped = 0;
+      var lines = text.split('\n');
+      for (var i = 0; i < lines.length; i++) if (lines[i].trim()) skipped++;
+      return { records: [], skipped: skipped };
+    }
+
     // text → { format, records, skipped }. onProgress(percent, phase) is optional.
+    // format 'nginx-error' is an error log of Nginx: it gives no record.
     function parse(text, onProgress) {
       var format = detectFormat(text);
       var res;
-      if (format === 'grafana-txt') res = parseGrafanaTxt(text, onProgress);
+      if (format === 'nginx-error') res = notMendix(text);
+      else if (format === 'grafana-txt') res = parseGrafanaTxt(text, onProgress);
       else if (format === 'grafana-json') res = parseGrafanaJson(text);
       else if (format === 'grafana-csv') res = parseGrafanaCsv(text, onProgress);
       else if (format === 'csv') res = parseCsv(text, onProgress);
