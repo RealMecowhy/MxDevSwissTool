@@ -64,6 +64,13 @@ Fixes only, found by running the tool on real captures and logs.
   `nginx-error` and gives no record. The Log Viewer says which tool reads it:
   the Error tab of the Nginx Log Analyzer. The Log Query Extractor says the same
   instead of counting skipped rows.
+- **The Nginx Log Analyzer reads the default `main` format of Nginx.** That
+  format ends with `"$http_x_forwarded_for"`, and the analyzer took the digits
+  and dots of the address there for a response time: `10.1.2.3` became 10.1
+  seconds, so the slowest URLs and their p95 were made up. A response time is
+  now only one number that fills the field. Behind a proxy the first forwarded
+  address is the client, as in the router log of Mendix Cloud, so the unique
+  IPs per URL and the sources of 404 scans count clients, not the proxy.
 
 ---
 

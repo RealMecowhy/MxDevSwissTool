@@ -211,7 +211,10 @@ async function nginxLoadFilesFromInput(files, type = 'access') {
   }
 }
 
-const NGINX_REGEX = /^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"(?:(\S+)\s+(\S+)\s+(\S+)|([^"]+))"\s+(\d{3})\s+(\d+|-)\s+"([^"]*)"\s+"([^"]*)"(?:\s+"?([\d.]+)"?)?/;
+// The field after the user agent is a response time only when it is one number and the whole
+// field: the default "main" format of Nginx writes "$http_x_forwarded_for" there, and an address
+// such as 10.1.2.3 was read as a time of 10.1 seconds.
+const NGINX_REGEX = /^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"(?:(\S+)\s+(\S+)\s+(\S+)|([^"]+))"\s+(\d{3})\s+(\d+|-)\s+"([^"]*)"\s+"([^"]*)"(?:\s+"?(\d+(?:\.\d+)?)"?(?=\s|$))?/;
 
 function nginxParseLine(line) {
   if (line.includes('request="') && line.includes('status="')) {
@@ -261,8 +264,17 @@ function nginxParseLine(line) {
   const dateFull = match[3];
   const dateOnly = dateFull ? dateFull.split(':')[0] : '';
   const timeOnly = dateFull && dateFull.includes(':') ? dateFull.substring(dateFull.indexOf(':') + 1).split(' ')[0] : '';
+  // Behind a proxy the address at the start of the line is the proxy's. When the line ends with
+  // "$http_x_forwarded_for" (the default "main" format), its first address is the client, as in
+  // the router log above.
+  let ip = match[1];
+  const fwd = line.match(/"[^"]*"\s+"[^"]*"\s+"([^"]*)"\s*$/);
+  if (fwd) {
+    const first = fwd[1].split(',')[0].trim();
+    if (/^(?:\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9a-f:]*::)[0-9a-f:]{2,39}|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7})$/i.test(first)) ip = first;
+  }
   return {
-    ip: match[1],
+    ip: ip,
     date: dateFull,
     dateOnly: dateOnly,
     timeOnly: timeOnly,
