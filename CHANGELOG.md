@@ -14,6 +14,48 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## v1.77.1 — 2026-12-22
+
+**The parsers no longer show what the input does not say.** Fixes only, from a
+review of the parsers and from real logs.
+
+### Fixed
+
+- **PostgreSQL health works on PostgreSQL 17 and later.** The bridge asked for
+  `buffers_backend`, which version 17 removed from `pg_stat_bgwriter`, so the
+  whole call failed. The column is not asked for there and the screen shows "—".
+- **Nginx: an address is no longer read as a response time.** The default `main`
+  log format ends with `"$http_x_forwarded_for"`, and `10.1.2.3` became 10.1
+  seconds in the slowest URLs. A response time written after that address is read
+  now, and when an upstream list holds several (`"0.001, 0.250"`) they are added
+  up.
+- **Nginx: behind a proxy the client is the forwarded address,** so unique IPs
+  and scanner sources count clients. This applies when the line starts with a
+  private address. A public address is kept, because anyone can send an
+  `X-Forwarded-For` header with any address in it.
+- **Nginx: a missing response time is not 0 ms.** Averages and percentiles use
+  the timed lines only, and a log without times says so.
+- **Nginx: the Timeline Correlator shows the request that matched.** With an
+  access log out of time order it showed a different one next to the event.
+- **An error log of Nginx is no longer read as a Mendix log.** Its `client:` and
+  `server:` fields became the time and the log node of a record. The Log Viewer
+  and the Log Query Extractor now say that the Nginx Log Analyzer reads it.
+- **Log Viewer: a file it cannot read no longer hides the log on screen.** The
+  message took the place of the rows. It is a notice now, also when the file is
+  dropped over an open log, where nothing was said at all.
+- **A Mendix Cloud start is no longer an error.** "oom" counted inside a word, so
+  the buildpack's "Headroom: 0%" line became an ERROR record at every start.
+- **Thread dump: a lock chain is not called a deadlock.** Only waits that close
+  into a circle are one. The tool finds the circle itself and names its threads,
+  because Mendix's own JSON dump lacks the JVM's "Found N deadlock" line. Chains
+  are listed apart, on the screen and in the Incident Report.
+- **Memory Inspector: no made-up "Old Gen Usage".** A class histogram holds no
+  such figure; the card says N/A and points to the GC log or the JVM metrics.
+- **OpenTelemetry: a metric named `constructor` or `toString`** no longer stops
+  the parser.
+
+---
+
 ## v1.77.0 — 2026-12-22
 
 **What is labelled anonymized is anonymized, and a report counts every error.**
@@ -47,67 +89,6 @@ Fixes only, found by running the tool on real captures and logs.
   filter that matches nothing now adds nothing, instead of everything.
 - **Nginx: the time window works for Mendix Cloud router logs,** in the Incident
   Report and in *SQL in window*.
-## Unreleased
-
-### Fixed
-
-- **A Mendix Cloud start is no longer an error in the log tools.** A container
-  line without a level is read as an error when it holds an error word, and "oom"
-  counted even inside a word, so the buildpack's "Calculated JVM Memory
-  Configuration … Headroom: 0%" line, written at every start, became an ERROR
-  record. "oom" now counts only at the start of a word (`OOM`, `OOMKilled`,
-  `oom-killer`).
-- **An error log of Nginx is no longer read as a Mendix log.** A server on
-  premises keeps it next to the Mendix log. The shared log parser fell back to
-  CSV for it, so the `client:` and `server:` fields of each line became the
-  timestamp and the log node of a record. The parser now detects it as
-  `nginx-error` and gives no record. The Log Viewer says which tool reads it:
-  the Error tab of the Nginx Log Analyzer. The Log Query Extractor says the same
-  instead of counting skipped rows.
-- **The Nginx Log Analyzer reads the default `main` format of Nginx.** That
-  format ends with `"$http_x_forwarded_for"`, and the analyzer took the digits
-  and dots of the address there for a response time: `10.1.2.3` became 10.1
-  seconds, so the slowest URLs and their p95 were made up. A response time is
-  now only one number that fills the field. Behind a proxy the first forwarded
-  address is the client, as in the router log of Mendix Cloud, so the unique
-  IPs per URL and the sources of 404 scans count clients, not the proxy.
-## Unreleased
-
-**Fixes found in a review of the parsers.** Each one is a place where
-the tool showed something other than what the input said.
-
-### Fixed
-
-- **The Nginx timeline correlator shows the request that matched.** A link carries
-  the position of its request in the parsed log, but the screen read that position
-  from the time-sorted list, so when the access log was out of time order it showed
-  a different request next to the event. The link is now resolved by the request's
-  own index (`nxCorrRequestOf`).
-- **The OTLP parser no longer stops on a metric named like an object method.** A
-  metric called `constructor` or `toString` threw, because the series were kept in
-  a plain object; they are kept in one without a prototype now.
-- **Masking catches keywords that begin or end with a non-ASCII letter.** A keyword
-  such as `Łódź` or `Zażółć` was matched with `\b`, which in JavaScript only knows
-  A–Z, so it was missed next to other letters or not matched at all. Such keywords
-  get a second, Unicode-aware pattern.
-- **The bridge's PostgreSQL health call works on PostgreSQL 17.** Version 17 moved
-  `buffers_backend` out of `pg_stat_bgwriter`, and the query failed the whole call.
-  On 17 and later the column is not asked for and the screen shows "—".
-
-### Changed
-
-- **The Memory Inspector no longer shows an "Old Gen Usage" figure.** A class
-  histogram holds no figure of the old generation; the number was made up. The card
-  says N/A and points to the GC log or the JVM metrics.
-- **The JVM thread dump separates lock chains from deadlocks.** A thread waiting for
-  a lock held by a blocked or waiting thread was called a deadlock. It is a lock
-  chain, and a deadlock only when it closes into a cycle, which the JVM reports
-  itself ("Found N deadlock"). The JVM's report is now the deadlock notice, the
-  chains are listed apart, and the incident report counts both under their own
-  names.
-- **A missing Nginx response time is no longer 0 ms.** A log format without
-  `$request_time` has no response time; it is now empty, not 0, the slowest-address
-  table averages only the lines that have one, and says so when none do.
 
 ---
 

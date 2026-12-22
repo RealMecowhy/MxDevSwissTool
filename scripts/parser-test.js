@@ -1939,7 +1939,7 @@ async function runAnonTests() {
   eq('anon keywords: a word that begins with one', kw('Żabka', 'Firma Żabka i żabka.').text, 'Firma [REDACTED] i [REDACTED].');
   eq('anon keywords: a name that ends with a full stop', kw('Acme S.A.', 'Umowa z Acme S.A. na rok').text, 'Umowa z [REDACTED] na rok');
   eq('anon keywords: a name made of signs', kw('C++', 'written in C++ and C++.').text, 'written in [REDACTED] and [REDACTED].');
-  eq('anon keywords: each place is counted once, though two patterns look at it', kw('Łódź', 'Łódź Łódź Łódź').count, 3);
+  eq('anon keywords: each place is counted once', kw('Łódź', 'Łódź Łódź Łódź').count, 3);
   eq('anon keywords: inside a longer word it is left alone', kw('żabka', 'z żabkami i żabka').text, 'z żabkami i [REDACTED]');
   eq('anon keywords: a plain keyword behaves as before', JSON.stringify(kw('Core,ACME', 'Core: ACME and Cores, core.')), '{"text":"[REDACTED]: [REDACTED] and Cores, [REDACTED].","count":3}');
 }
@@ -2090,7 +2090,7 @@ const wsreSecWithErrors = { id: 'ws-rest-extractor', title: 'WSRE', subtitle: '5
 const jvmSecWithDeadlock = {
   id: 'thread-dump', title: 'JVM', subtitle: '',
   columns: ['Metric', 'Value'],
-  rows: [['BLOCKED', 1], ['Deadlocks reported by the JVM', 2], ['Lock chains (waiting on a blocked or waiting holder)', 3]]
+  rows: [['BLOCKED', 1], ['Deadlocks detected', 2], ['Lock chains (waiting on a blocked or waiting holder)', 3]]
 };
 
 ok('summary: counts errors+critical from Log Viewer, not warnings',
@@ -2103,10 +2103,10 @@ ok('summary: pulls WSRE failed-call count from its own subtitle',
   summarize([wsreSecWithErrors], 'W').indexOf('2 failed calls') !== -1);
 ok('summary: surfaces JVM deadlocks when present',
   summarize([jvmSecWithDeadlock], 'W').indexOf('2 deadlocks') !== -1);
-ok('summary: a lock chain is counted apart from a deadlock the JVM reported',
+ok('summary: a lock chain is counted apart from a deadlock',
   summarize([jvmSecWithDeadlock], 'W').indexOf('3 lock chains') !== -1);
-ok('summary: no JVM report ("—") is no deadlock',
-  summarize([{ id: 'thread-dump', title: 'JVM', subtitle: '', columns: ['Metric', 'Value'], rows: [['Deadlocks reported by the JVM', '—'], ['Lock chains (waiting on a blocked or waiting holder)', 1]] }], 'W').indexOf('deadlock') === -1);
+ok('summary: lock chains alone are no deadlock',
+  summarize([{ id: 'thread-dump', title: 'JVM', subtitle: '', columns: ['Metric', 'Value'], rows: [['Deadlocks detected', 0], ['Lock chains (waiting on a blocked or waiting holder)', 1]] }], 'W').indexOf('deadlock') === -1);
 eq('summary: always leads with the period', summarize([], 'X → Y'), 'Period: X → Y');
 ok('summary: a source with no matching columns contributes no clause',
   summarize([{ id: 'nginx-log', title: 'n', subtitle: '', columns: ['Time', 'Status'], rows: [['t', 500]] }], 'W') === 'Period: W');
@@ -4675,6 +4675,19 @@ eq('group by lock: one lock group (both blocked threads wait on <0x1>)', jvmLock
 eq('group by lock: 2 waiters on that lock', jvmLockGroups[0].waiters.length, 2);
 ok('group by lock: waiter names extracted without quotes', jvmLockGroups[0].waiters.indexOf('pool-1-thread-2') !== -1);
 
+// Deadlock or lock chain: only a closed cycle is a deadlock, and it is one without the
+// JVM's own "Found N deadlock" line, which the m2ee JSON dump never has.
+const jvmTh = (name, waits, holds) => '"' + name + '" #1\n   java.lang.Thread.State: BLOCKED (on object monitor)\n        at a.B.c(B.java:1)\n' +
+  '        - waiting to lock <0x' + waits + '> (a java.lang.Object)\n' + (holds ? '        - locked <0x' + holds + '> (a java.lang.Object)\n' : '') + '\n';
+const jvmLinks = dump => { const p = global.jvmParseThreadDump(dump); const l = global.jvmFindLockLinks(p.blocked, p.waiting); return l.cycles.map(c => c.map(x => x.waiter).join('>')).join('|') + ' / ' + l.chains.map(x => x.waiter + '>' + x.holder).join('|'); };
+eq('locks: two threads waiting for each other are one deadlock', jvmLinks(jvmTh('A', 'a1', 'b2') + jvmTh('B', 'b2', 'a1')), 'A>B / ');
+eq('locks: three in a circle are one deadlock', jvmLinks(jvmTh('A', 'a1', 'c3') + jvmTh('B', 'b2', 'a1') + jvmTh('C', 'c3', 'b2')), 'A>B>C / ');
+eq('locks: two separate circles are two', jvmLinks(jvmTh('A', 'a1', 'b2') + jvmTh('B', 'b2', 'a1') + jvmTh('C', 'c3', 'd4') + jvmTh('D', 'd4', 'c3')), 'A>B|C>D / ');
+eq('locks: a chain that ends at a thread waiting for something else is no deadlock', jvmLinks(jvmTh('A', 'a1') + jvmTh('B', 'e5', 'a1')), ' / A>B');
+eq('locks: a thread that waits for a deadlocked one is a chain next to it', jvmLinks(jvmTh('X', 'a1') + jvmTh('A', 'a1', 'b2') + jvmTh('B', 'b2', 'a1')), 'B>A / X>B');
+eq('locks: the m2ee JSON dump', jvmLinks(JSON.stringify({ A: ['at a.B.c', '- waiting to lock <0xa1>', '- locked <0xb2>'], B: ['at a.B.d', '- waiting to lock <0xb2>', '- locked <0xa1>'] })), 'A>B / ');
+eq('locks: a dump without any', jvmLinks(jvmDumpAfter), ' / ');
+
 const jvmChanges = global.jvmCompareDumps(jvmDumpBefore, jvmDumpAfter);
 const jvmChangeByName = {};
 jvmChanges.forEach(function (c) { jvmChangeByName[c.name] = c; });
@@ -4705,15 +4718,25 @@ eq('hour derivation: unrecognized format falls back to a 13-char slice, not a cr
 
 // The default "main" format of Nginx ends with "$http_x_forwarded_for", not with a response time.
 const nxMain = function (tail) { return global.nginxParseLine('10.0.0.2 - - [24/Jul/2026:10:15:23 +0000] "GET /api/orders HTTP/1.1" 200 1234 "-" "Mozilla/5.0" ' + tail); };
-eq('main format: a forwarded IPv4 address is no response time', nxMain('"203.0.113.5"').time, 0);
-eq('main format: nor is a forwarded IPv6 address', nxMain('"2001:db8::7"').time, 0);
+eq('main format: a forwarded IPv4 address is no response time', nxMain('"203.0.113.5"').time, null);
+eq('main format: nor is a forwarded IPv6 address', nxMain('"2001:db8::7"').time, null);
 eq('main format: the client is the forwarded address, not the proxy', nxMain('"203.0.113.5"').ip, '203.0.113.5');
 eq('main format: of a chain of proxies, the first address', nxMain('"203.0.113.6, 10.0.0.9"').ip, '203.0.113.6');
 eq('main format: IPv6 forwarded', nxMain('"2001:db8::7"').ip, '2001:db8::7');
 eq('main format: nothing forwarded keeps the address of the line', nxMain('"-"').ip, '10.0.0.2');
 eq('$request_time after the user agent is still read', nxMain('0.250').time, 0.25);
 eq('quoted too', nxMain('"0.250"').time, 0.25);
-eq('the combined format without either is unchanged', JSON.stringify([nxMain('').ip, nxMain('').time, nxMain('').userAgent]), JSON.stringify(['10.0.0.2', 0, 'Mozilla/5.0']));
+eq('the combined format without either is unchanged', JSON.stringify([nxMain('').ip, nxMain('').time, nxMain('').userAgent]), JSON.stringify(['10.0.0.2', null, 'Mozilla/5.0']));
+eq('main format with $request_time added: both are read', JSON.stringify([nxMain('"203.0.113.5" 0.250').ip, nxMain('"203.0.113.5" 0.250').time]), JSON.stringify(['203.0.113.5', 0.25]));
+eq('...also when nothing was forwarded', nxMain('"-" 0.350').time, 0.35);
+eq('...and without quotes around a chain of addresses', nxMain('203.0.113.6, 10.0.0.9 0.250').time, 0.25);
+eq('two servers tried: their times are added up', [nxMain('"0.001, 0.250"').time, nxMain('0.001, 0.250').time].map(t => t.toFixed(3)).join(' '), '0.251 0.251');
+eq('a number after an unknown field is no response time', nxMain('"gzip" 1.75').time, null);
+const nxDirect = function (addr) { return global.nginxParseLine(addr + ' - - [24/Jul/2026:10:15:23 +0000] "GET /wp-login.php HTTP/1.1" 404 12 "-" "curl/8" "8.8.8.8"').ip; };
+eq('a public address the server saw itself is not replaced by a claimed one', nxDirect('198.51.100.66'), '198.51.100.66');
+eq('...nor is a public IPv6 one', nxDirect('2001:db8::66'), '2001:db8::66');
+eq('behind a private proxy the forwarded address is the client', ['10.0.0.2', '172.31.0.4', '192.168.1.1', '100.64.0.1', '127.0.0.1', '::1', 'fd00::1', 'unix:'].map(nxDirect).join(' '), Array(8).fill('8.8.8.8').join(' '));
+eq('172.32 and 100.128 are public', [nxDirect('172.32.0.1'), nxDirect('100.128.0.1')].join(' '), '172.32.0.1 100.128.0.1');
 
 ok('worker threshold: matches the 2 MB convention shared with LQE/MFT/WSRE', global.NGINX_WORKER_THRESHOLD === 2 * 1024 * 1024);
 
@@ -6990,7 +7013,7 @@ console.log('\nOne parser (shared parser vs the pre-v1.69 Log Viewer parser)');
             if (level === 'WARNING') level = 'WARN';
             if (level === 'ERR' || level === 'FATAL') level = 'ERROR';
             rest = levelMatch[2].trim();
-          } else if (/error|exception|fail|crashed|unhealthy|oom|out of memory/i.test(rest)) {
+          } else if (/error|exception|fail|crashed|unhealthy|\boom|out of memory/i.test(rest)) { // the one rule changed on purpose since: "Headroom" is no error
             level = 'ERROR';
           }
           prev = { line: lineNum, ts: m[1].trim(), level, node, msg: rest, raw: line };

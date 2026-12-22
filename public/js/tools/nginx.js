@@ -211,10 +211,8 @@ async function nginxLoadFilesFromInput(files, type = 'access') {
   }
 }
 
-// The field after the user agent is a response time only when it is one number and the whole
-// field: the default "main" format of Nginx writes "$http_x_forwarded_for" there, and an address
-// such as 10.1.2.3 was read as a time of 10.1 seconds.
-const NGINX_REGEX = /^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"(?:(\S+)\s+(\S+)\s+(\S+)|([^"]+))"\s+(\d{3})\s+(\d+|-)\s+"([^"]*)"\s+"([^"]*)"(?:\s+"?(\d+(?:\.\d+)?)"?(?=\s|$))?/;
+// Group 12 is whatever follows the user agent; nginxParseLine reads it field by field.
+const NGINX_REGEX = /^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"(?:(\S+)\s+(\S+)\s+(\S+)|([^"]+))"\s+(\d{3})\s+(\d+|-)\s+"([^"]*)"\s+"([^"]*)"(.*)/;
 
 function nginxParseLine(line) {
   if (line.includes('request="') && line.includes('status="')) {
@@ -265,15 +263,28 @@ function nginxParseLine(line) {
   const dateFull = match[3];
   const dateOnly = dateFull ? dateFull.split(':')[0] : '';
   const timeOnly = dateFull && dateFull.includes(':') ? dateFull.substring(dateFull.indexOf(':') + 1).split(' ')[0] : '';
-  // Behind a proxy the address at the start of the line is the proxy's. When the line ends with
-  // "$http_x_forwarded_for" (the default "main" format), its first address is the client, as in
-  // the router log above.
-  let ip = match[1];
-  const fwd = line.match(/"[^"]*"\s+"[^"]*"\s+"([^"]*)"\s*$/);
-  if (fwd) {
-    const first = fwd[1].split(',')[0].trim();
-    if (/^(?:\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9a-f:]*::)[0-9a-f:]{2,39}|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7})$/i.test(first)) ip = first;
+  // After the user agent a log format can add "$http_x_forwarded_for" (the default "main"
+  // format does), a response time, or both. An address such as 10.1.2.3 is no time of 10.1
+  // seconds. $upstream_response_time lists one time per server tried ("0.001, 0.250").
+  const isAddress = /^(?:\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9a-f:]*::)[0-9a-f:]{2,39}|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7})$/i;
+  let forwarded = null;
+  let time = null; // null: the line has no response time, which is not 0 ms
+  for (const field of match[12].match(/"[^"]*"|[^\s",]+(?:\s*,\s*[^\s",]+)*/g) || []) {
+    const values = field.replace(/"/g, '').split(/\s*,\s*|\s+:\s+/);
+    if (isAddress.test(values[0].trim())) {
+      forwarded = forwarded || values[0].trim();
+    } else if (/^\d+(?:\.\d+)?$/.test(values[0]) && values.every(v => /^(?:\d+(?:\.\d+)?|-)$/.test(v))) {
+      time = values.reduce((sum, v) => sum + (parseFloat(v) || 0), 0);
+      break;
+    } else if (values[0] !== '-') {
+      break; // an unknown field: a number after it could be anything
+    }
   }
+  // Behind a proxy the line starts with the proxy's address and the client is the forwarded
+  // one. A line that starts with a public address keeps it: the server saw that address
+  // itself, while anyone can send an X-Forwarded-For header with any address in it.
+  const isProxy = /^(?:unix:|10\.|127\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|f[cd][0-9a-f]{2}:|fe80:)/i;
+  const ip = forwarded && isProxy.test(match[1]) ? forwarded : match[1];
   return {
     ip: ip,
     date: dateFull,
@@ -283,7 +294,7 @@ function nginxParseLine(line) {
     url: match[5] || match[7] || '-',
     status: parseInt(match[8], 10),
     bytes: match[9] === '-' ? 0 : parseInt(match[9], 10),
-    time: match[12] ? parseFloat(match[12]) : null, // null: the log format has no $request_time
+    time: time,
     referer: match[10],
     userAgent: match[11],
     rawLine: line
@@ -768,7 +779,7 @@ async function nginxAggregateAndRender() {
 
   document.getElementById('nx-slow-table').querySelector('tbody').innerHTML = slowestUrls.map(u =>
     `<tr><td style="padding:4px 8px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:var(--info);text-decoration:underline" title="${esc(u[0])}" onclick="nginxSetFilter('url', ${jsArg(u[0])})">${esc(u[0])}</td><td style="padding:4px 8px">${u[1].toFixed(3)}</td><td style="padding:4px 8px">${u[2].toFixed(3)}</td><td style="padding:4px 8px">${u[3].toFixed(3)}</td><td style="padding:4px 8px">${window.mtFmtInt(u[4])}</td></tr>`
-  ).join('') || '<tr><td colspan="5" style="padding:4px 8px;color:var(--text-muted)">No response times in this log: its format has no $request_time.</td></tr>';
+  ).join('') || '<tr><td colspan="5" style="padding:4px 8px;color:var(--text-muted)">No response times found in this log. The tool reads $request_time after the user agent.</td></tr>';
 
   document.getElementById('nx-bw-table').querySelector('tbody').innerHTML = bwHogs.map(u =>
     `<tr><td style="padding:4px 8px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:var(--info);text-decoration:underline" title="${esc(u[0])}" onclick="nginxSetFilter('url', ${jsArg(u[0])})">${esc(u[0])}</td><td style="padding:4px 8px">${nginxFormatBytes(u[1])}</td><td style="padding:4px 8px">${window.mtFmtInt(u[2])}</td></tr>`

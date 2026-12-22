@@ -157,6 +157,34 @@ function jvmCompareDumps(textA, textB) {
   return changes;
 }
 
+// Pure. Who waits for a lock that another blocked or waiting thread holds, split in two:
+//   cycles — the waits close into a circle (A waits for B, B for A). That is a deadlock,
+//            also in a dump without the JVM's own "Found N deadlock" line: the m2ee JSON
+//            dump has none, and a paste may be cut off before it.
+//   chains — every other such wait. Its holder may still move on.
+function jvmFindLockLinks(blocked, waiting) {
+  const stuck = [...blocked, ...waiting.filter(t => t.trace.includes('waiting to lock'))];
+  const nameOf = t => t.name.split('"')[1] || t.name;
+  const linkOf = new Map(); // waiting thread → its one link
+  stuck.forEach(t => {
+    const lockMatch = t.trace.match(/waiting to lock <([0-9a-fx]+)>/);
+    const holder = lockMatch && stuck.find(other => other !== t && other.trace.includes('locked <' + lockMatch[1] + '>'));
+    if (holder) linkOf.set(t, { waiter: nameOf(t), holder: nameOf(holder), lock: lockMatch[1], next: holder });
+  });
+  const cycles = [], inCycle = new Set();
+  linkOf.forEach((_, start) => {
+    const path = [];
+    let t = start;
+    while (linkOf.has(t) && !inCycle.has(t) && !path.includes(t)) { path.push(t); t = linkOf.get(t).next; }
+    if (!path.includes(t)) return;
+    const members = path.slice(path.indexOf(t));
+    members.forEach(m => inCycle.add(m));
+    cycles.push(members.map(m => linkOf.get(m)));
+  });
+  return { cycles: cycles, chains: Array.from(linkOf).filter(e => !inCycle.has(e[0])).map(e => e[1]) };
+}
+window.jvmFindLockLinks = jvmFindLockLinks;
+
 function analyzeThreadDump() {
   const input = document.getElementById('thread-dump-input').value;
   const res = document.getElementById('thread-dump-result');
@@ -168,31 +196,19 @@ function analyzeThreadDump() {
   const parsed = jvmParseThreadDump(input);
   const blocked = parsed.blocked, waiting = parsed.waiting, runnable = parsed.runnable;
 
-  // Lock chains: threads waiting for locks held by other blocked/waiting threads.
-  // This is a deadlock only when the chain closes into a cycle (A waits for B, B for C,
-  // and C may be running on); the JVM checks for cycles itself and prints
-  // "Found N deadlock" when it finds one, so that line is the deadlock signal.
-  const deadlocks = [];
-  const allProblematic = [...blocked, ...waiting.filter(t => t.trace.includes('waiting to lock'))];
-  allProblematic.forEach(t => {
-    const lockMatch = t.trace.match(/waiting to lock <([0-9a-fx]+)>/);
-    if (lockMatch) {
-      const targetLock = lockMatch[1];
-      const holder = allProblematic.find(other => other !== t && other.trace.includes('locked <' + targetLock + '>'));
-      if (holder) deadlocks.push({ waiter: t.name.split('"')[1] || t.name, holder: holder.name.split('"')[1] || holder.name, lock: targetLock });
-    }
-  });
-
-  // The JVM's own deadlock report: jstack prints it after finding a cycle.
-  const foundDeadlockMatch = input.match(/Found (\d+) deadlock/);
+  const locks = jvmFindLockLinks(blocked, waiting);
+  // The JVM's own report also covers java.util.concurrent locks, which leave no
+  // "waiting to lock" line for the check above.
+  const jvmReported = input.match(/Found (\d+) deadlock/);
+  const deadlockCount = Math.max(jvmReported ? parseInt(jvmReported[1], 10) : 0, locks.cycles.length);
 
   // Stash a lightweight summary for the Incident Report. A thread dump is a
   // point-in-time snapshot (no time window), so the report includes it only when
   // one has actually been analyzed here (data-driven rule).
   window._jvmLastSummary = {
     blocked: blocked.length, waiting: waiting.length, runnable: runnable.length,
-    total: blocked.length + waiting.length + runnable.length, deadlocks: deadlocks.length,
-    jvmDeadlocks: foundDeadlockMatch ? parseInt(foundDeadlockMatch[1], 10) : null,
+    total: blocked.length + waiting.length + runnable.length, deadlocks: deadlockCount,
+    lockChains: locks.chains.length,
     blockedThreads: blocked.slice(0, 25).map(function (t) { return (t.name.split('"')[1] || t.name); })
   };
 
@@ -217,9 +233,9 @@ function analyzeThreadDump() {
   }
   html += `</p></div></div>`;
 
-  if (deadlocks.length > 0) {
-    html += `<div class="notice notice-warning" style="margin-bottom:var(--sp-3)"><strong>⚠️ ${deadlocks.length} lock chain(s)</strong>: a thread waits for a lock held by a thread that is itself blocked or waiting. This is a deadlock only when the chain closes into a cycle; the JVM reports a cycle itself as "Found N deadlock".<ul style="margin-top:4px;padding-left:1.2em">`;
-    deadlocks.forEach(d => { html += `<li><code>${escHtml(d.waiter)}</code> waiting for lock held by <code>${escHtml(d.holder)}</code> (lock: ${d.lock})</li>`; });
+  if (locks.chains.length > 0) {
+    html += `<div class="notice notice-warning" style="margin-bottom:var(--sp-3)"><strong>⚠️ ${locks.chains.length} lock chain(s)</strong>: a thread waits for a lock held by a thread that is itself blocked or waiting. These waits do not close into a circle, so this is a lead and not a deadlock: look at what the thread at the end of the chain is doing.<ul style="margin-top:4px;padding-left:1.2em">`;
+    locks.chains.forEach(d => { html += `<li><code>${escHtml(d.waiter)}</code> waiting for lock held by <code>${escHtml(d.holder)}</code> (lock: ${d.lock})</li>`; });
     html += '</ul></div>';
   }
 
@@ -245,8 +261,11 @@ function analyzeThreadDump() {
     });
   }
 
-  if (foundDeadlockMatch) {
-    html = `<div class="notice notice-error" style="margin-bottom:var(--sp-3)"><strong>⚠️ Java detected ${foundDeadlockMatch[1]} deadlock(s) in this thread dump.</strong> Look for "waiting to lock" entries above.</div>` + html;
+  if (deadlockCount > 0) {
+    const cycleList = locks.cycles.map(c => '<li>' + c.concat(c[0]).map(d => `<code>${escHtml(d.waiter)}</code>`).join(' → ') + '</li>').join('');
+    html = `<div class="notice notice-error" style="margin-bottom:var(--sp-3)"><strong>⚠️ ${deadlockCount} deadlock(s) in this thread dump.</strong> ` +
+      (cycleList ? `Each thread waits for a lock the next one holds, so none of them can go on.<ul style="margin-top:4px;padding-left:1.2em">${cycleList}</ul>`
+        : 'The JVM reports it at the end of the dump, with the threads and locks involved.') + '</div>' + html;
   }
 
   res.innerHTML = html;
@@ -301,8 +320,8 @@ window.jvmReportSection = function() {
   if (!s || !s.total) return null;
   const rows = [
     ['BLOCKED', s.blocked], ['WAITING', s.waiting], ['RUNNABLE', s.runnable],
-    ['Total threads', s.total], ['Deadlocks reported by the JVM', s.jvmDeadlocks === null || s.jvmDeadlocks === undefined ? '—' : s.jvmDeadlocks],
-    ['Lock chains (waiting on a blocked or waiting holder)', s.deadlocks]
+    ['Total threads', s.total], ['Deadlocks detected', s.deadlocks],
+    ['Lock chains (waiting on a blocked or waiting holder)', s.lockChains]
   ];
   if (s.blockedThreads && s.blockedThreads.length) {
     rows.push(['Blocked threads', s.blockedThreads.join(', ') + (s.blocked > s.blockedThreads.length ? ', …' : '')]);

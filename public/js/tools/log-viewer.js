@@ -86,6 +86,9 @@ function logLoadFiles(files) {
     // The Data Hub carries ONE file; with a multi-file drop the last one that
     // actually parsed is shared and the rest are reported as staying here.
     let shareable = null;
+    // Files that gave nothing while no log was on screen: what they said there is gone
+    // once a log is, so it is repeated as a toast.
+    const unread = [];
     // Sequential to keep file order deterministic before the timestamp merge-sort
     for (const f of list) {
       try {
@@ -106,6 +109,8 @@ function logLoadFiles(files) {
             records: added,
             format: logDetectSourceFormat(f.name, text)
           };
+        } else if (!before) {
+          unread.push(logUnreadReason(parsed, f.name));
         }
       } catch (err) {
         console.error('Failed to load ' + f.name, err);
@@ -113,11 +118,12 @@ function logLoadFiles(files) {
       }
     }
     // A file that failed to parse must not cost the log that was on screen.
+    if (prev || shareable) unread.forEach(why => window.mtToast(why, 'warning'));
     if (prev && !shareable) { logRestore(prev); hideLoader(); return; }
     // Sharing the decompressed text is what lets the other log tools consume a
     // .gz download at all — only the Log Viewer knows how to unpack one.
     if (shareable && window.mtHub) {
-      window.mtHub.setSource(Object.assign({ origin: 'log-viewer', siblings: list.length - 1 }, shareable));
+      window.mtHub.setSource(Object.assign({ origin: 'log-viewer', siblings: loaded.length - 1 }, shareable));
     }
     hideLoader();
     if (prev && shareable) logOfferUndo(prev, logReplacedMessage(prev.entries, logFilesLabel(logAllEntries)), loaded);
@@ -265,6 +271,14 @@ function logRecordsToEntries(records, text, filename) {
 }
 window.logRecordsToEntries = logRecordsToEntries;
 
+// Why a file gave no entries. An error log of Nginx sits next to the Mendix log on a server
+// on premises, so it says which tool reads it.
+function logUnreadReason(res, filename) {
+  return res.format === 'nginx-error'
+    ? filename + ' is an error log of Nginx, not a Mendix log. The Nginx Log Analyzer reads it, on its Error tab.'
+    : 'Could not parse any log entries from ' + filename + '. Ensure the file is a plain text Mendix log.';
+}
+
 // Returns the shared parser's result, which the Data Hub hands to the other log tools.
 // `parsed` — records the Hub already holds for this very text — skips the parse; their
 // offsets still fit, because the parser normalizes line endings exactly as logLf does.
@@ -287,12 +301,11 @@ function logParseContent(text, filename, parsed) {
   }
 
   if (entries.length === 0) {
-    // An error log of Nginx sits next to the Mendix log on a server on premises; say which tool reads it.
-    const why = res.format === 'nginx-error'
-      ? window.escHtml(filename) + ' is an error log of Nginx, not a Mendix log. The Nginx Log Analyzer reads it, on its Error tab.'
-      : 'Could not parse any log entries from this file. Ensure the file is a plain text Mendix log.';
+    const why = logUnreadReason(res, filename);
+    // The message takes the place of the rows, so over a loaded log it is a toast.
+    if (logAllEntries.length) { window.mtToast(why, 'warning'); return res; }
     document.getElementById('log-virtual-list').innerHTML =
-      '<div style="padding:var(--sp-8);text-align:center;color:var(--danger)">' + why + '</div>';
+      '<div style="padding:var(--sp-8);text-align:center;color:var(--danger)">' + window.escHtml(why) + '</div>';
     document.getElementById('log-virtual-list').style.display = 'block';
     document.getElementById('log-empty-state').style.display  = 'none';
     return res;

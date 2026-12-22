@@ -1612,6 +1612,77 @@ async function run() {
     eq('Nginx: after Clear nothing of the old file is left for the report', ngx.afterClear, null);
     eq('...nor in the date filter', ngx.dates + '/' + ngx.datesAfterClear, '2/1');
 
+    // What the parsers cannot show on their own: the notices around their results.
+    console.log('\nThread dumps, response times and files a tool cannot read');
+    const shown = await page.evaluate(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const text = el => el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+      const out = {};
+      const th = (n, waits, holds) => '"' + n + '" #1\n   java.lang.Thread.State: BLOCKED (on object monitor)\n\t- waiting to lock <0x' + waits + '> (a X)\n' + (holds ? '\t- locked <0x' + holds + '> (a X)\n' : '') + '\n';
+      const dump = d => {
+        document.getElementById('thread-dump-input').value = d;
+        window.analyzeThreadDump();
+        const n = kind => document.querySelectorAll('#thread-dump-result .notice-' + kind).length;
+        const row = r => window.jvmReportSection().rows.find(x => x[0].indexOf(r) === 0)[1];
+        return n('error') + ' red, ' + n('warning') + ' yellow, report ' + row('Deadlocks') + '/' + row('Lock chains');
+      };
+      out.cycle = dump(th('A', 'a1', 'b2') + th('B', 'b2', 'a1'));
+      out.cycleText = text(document.querySelector('#thread-dump-result .notice-error li'));
+      out.cycleJvm = dump(th('A', 'a1', 'b2') + th('B', 'b2', 'a1') + 'Found 1 deadlock.\n');
+      out.jvmOnly = dump(th('A', 'e5') + 'Found 1 deadlock.\n');
+      out.chain = dump(th('A', 'a1') + th('B', 'e5', 'a1'));
+
+      document.getElementById('mi-input').value = '   1:       1000000      200000000  com.mendix.basis.objectmanagement.MendixObjectImpl\n   2:        500000       60000000  [B\n';
+      window.miAnalyze();
+      out.oldGen = /Old Gen Usage\s*N\/A/.test(text(document.getElementById('mi-results')));
+
+      const access = async tail => {
+        window.nginxClearData();
+        document.getElementById('nginx-log-input').value = '10.0.0.2 - - [24/Jul/2026:10:15:23 +0000] "GET /a HTTP/1.1" 200 12 "-" "Mozilla/5.0"' + tail;
+        window.nginxAnalyzeLogs();
+        await wait(500);
+        return text(document.querySelector('#nx-slow-table tbody'));
+      };
+      out.noTime = await access('');
+      out.mainTime = await access(' "203.0.113.5" 0.250');
+      window.nginxClearData();
+
+      const mx = '2026-11-23T09:00:00.000000 [runtime-container/a1]   INFO - Core: started\n2026-11-23T09:00:01.000000 [runtime-container/a1]   ERROR - Core: x\n';
+      const nx = '2026/11/23 09:00:00 [error] 12#12: *5 connect() failed, client: 203.0.113.5, server: shop.example.test\n';
+      const f = (t, n) => new File([t], n, { type: 'text/plain' });
+      const drop = async (...files) => {
+        document.querySelectorAll('#mt-toast-container > *').forEach(e => e.remove());
+        window.logLoadFiles(files);
+        await wait(700);
+        const list = document.getElementById('log-virtual-list');
+        const told = Array.from(document.querySelectorAll('#mt-toast-container > *')).filter(e => /error log of Nginx/.test(e.textContent)).length;
+        return (/started/.test(list.textContent) ? 'log' : 'no log') + ', ' + (/error log of Nginx/.test(list.textContent) ? 'message in the list' : told + ' toast');
+      };
+      window.logClear();
+      out.errorAlone = await drop(f(nx, 'error.log'));
+      out.logThenError = await drop(f(mx, 'app.log'), f(nx, 'error.log'));
+      out.others = window.mtHub.getSource().siblings;
+      out.errorOverLog = await drop(f(nx, 'error.log'));
+      window.logClear();
+      out.errorThenLog = await drop(f(nx, 'error.log'), f(mx, 'app.log'));
+      window.logClear();
+      document.querySelectorAll('#mt-toast-container > *').forEach(e => e.remove());
+      return out;
+    });
+    eq('Thread dump: threads waiting for each other are a deadlock without the JVM saying so', shown.cycle, '1 red, 0 yellow, report 1/0');
+    eq('...and it names them', shown.cycleText, 'A → B → A');
+    eq('...one deadlock, not two, when the JVM says so too', shown.cycleJvm, '1 red, 0 yellow, report 1/0');
+    eq('Thread dump: a deadlock only the JVM reports is shown', shown.jvmOnly, '1 red, 0 yellow, report 1/0');
+    eq('Thread dump: a lock chain is no deadlock', shown.chain, '0 red, 1 yellow, report 0/1');
+    ok('Memory Inspector: a class histogram gives no Old Gen figure', shown.oldGen);
+    ok('Nginx: a log without response times says so instead of 0.000', /^No response times found/.test(shown.noTime), shown.noTime);
+    eq('Nginx: the time after a forwarded address is read', shown.mainTime, '/a 0.250 0.250 0.250 1'.replace(/ /g, ''));
+    eq('Log Viewer: an Nginx error log on its own is named in the list', shown.errorAlone, 'no log, message in the list');
+    eq('Log Viewer: ...next to a Mendix log it does not hide it', shown.logThenError, 'log, 1 toast');
+    eq('Log Viewer: ...and is not counted as another loaded file', shown.others, 0);
+    eq('Log Viewer: ...dropped over an open log it says why nothing changed', shown.errorOverLog, 'log, 1 toast');
+    eq('Log Viewer: ...and is not passed over when it comes first', shown.errorThenLog, 'log, 1 toast');
+
     // Service worker (audit A01): Cache Storage may hold the app's own static
     // files and nothing else, and the app must still open with the network gone.
     // The probe is a same-origin GET answered 200 that is not a static file of
