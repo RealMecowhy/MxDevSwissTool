@@ -57,6 +57,13 @@ Fixes only, found by running the tool on real captures and logs.
   Configuration … Headroom: 0%" line, written at every start, became an ERROR
   record. "oom" now counts only at the start of a word (`OOM`, `OOMKilled`,
   `oom-killer`).
+- **An error log of Nginx is no longer read as a Mendix log.** A server on
+  premises keeps it next to the Mendix log. The shared log parser fell back to
+  CSV for it, so the `client:` and `server:` fields of each line became the
+  timestamp and the log node of a record. The parser now detects it as
+  `nginx-error` and gives no record. The Log Viewer says which tool reads it:
+  the Error tab of the Nginx Log Analyzer. The Log Query Extractor says the same
+  instead of counting skipped rows.
 
 ---
 

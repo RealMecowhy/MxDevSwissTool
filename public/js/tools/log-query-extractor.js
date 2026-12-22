@@ -534,7 +534,8 @@ function lqeUpdateSkippedNote() {
   if (!el) return;
   const parts = [];
   if (lqeSourceFormat === 'live') parts.push('live log');
-  if (lqeSkippedLines > 0) parts.push(lqeSkippedLines + ' line' + (lqeSkippedLines === 1 ? '' : 's') + ' skipped');
+  if (lqeSourceFormat === 'nginx-error') parts.push('error log of Nginx');
+  else if (lqeSkippedLines > 0) parts.push(lqeSkippedLines + ' line' + (lqeSkippedLines === 1 ? '' : 's') + ' skipped');
   if (parts.length === 0) {
     el.style.display = 'none';
     el.textContent = '';
@@ -542,8 +543,9 @@ function lqeUpdateSkippedNote() {
   }
   el.style.display = '';
   el.textContent = ' · ' + parts.join(' · ');
-  el.title =
-    (lqeSourceFormat === 'live'
+  el.title = lqeSourceFormat === 'nginx-error'
+    ? 'This file is an error log of Nginx, not a Mendix log. The Nginx Log Analyzer reads it, on its Error tab. It holds no SQL.'
+    : (lqeSourceFormat === 'live'
       ? 'Mendix Cloud live-log format detected — SQL is extracted where the log has it (ConnectionBus_Retrieve) along with slow-query warnings (ConnectionBus_Queries). A Studio Pro CSV export with TRACE levels gives the fullest detail. '
       : '') +
     (lqeSkippedLines > 0
