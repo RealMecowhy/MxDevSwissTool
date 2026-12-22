@@ -47,6 +47,16 @@ Fixes only, found by running the tool on real captures and logs.
   filter that matches nothing now adds nothing, instead of everything.
 - **Nginx: the time window works for Mendix Cloud router logs,** in the Incident
   Report and in *SQL in window*.
+## Unreleased
+
+### Fixed
+
+- **A Mendix Cloud start is no longer an error in the log tools.** A container
+  line without a level is read as an error when it holds an error word, and "oom"
+  counted even inside a word, so the buildpack's "Calculated JVM Memory
+  Configuration … Headroom: 0%" line, written at every start, became an ERROR
+  record. "oom" now counts only at the start of a word (`OOM`, `OOMKilled`,
+  `oom-killer`).
 
 ---
 

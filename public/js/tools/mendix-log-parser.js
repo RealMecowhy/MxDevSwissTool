@@ -38,7 +38,10 @@
     var PLATFORM_SOURCE = /^\[([^\]]+)\]\s+(.*)$/;
     var PLATFORM_LEVEL = /^(TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|ERR|FATAL)[\s:-]+(.*)$/i;
     // No level at all: a supervisor reporting a crash still has to surface as an error.
-    var PLATFORM_ERROR_WORDS = /error|exception|fail|crashed|unhealthy|oom|out of memory/i;
+    // "oom" only at the start of a word (OOM, OOMKilled, oom-killer): inside a word it is
+    // something else, and the buildpack's "Calculated JVM Memory Configuration: ...
+    // Headroom: 0%" line, written at every start, was read as an error.
+    var PLATFORM_ERROR_WORDS = /error|exception|fail|crashed|unhealthy|\boom|out of memory/i;
     // Foreign log lines: a library bundled with the app (opensaml, the AWS SDK, Xerces) logs
     // through its own framework straight to stdout, so the line lands in the middle of the
     // Mendix log WITHOUT the Mendix prefix. Two shapes occur in real cloud logs:
