@@ -1505,6 +1505,113 @@ async function run() {
     ok('no clickable span/div in the shipped markup is left unreachable',
       unreachable.length === 0, unreachable.slice(0, 5).join(' | '));
 
+    // Wave 44: what leaves the app, and what enters the page from a log.
+    console.log('\nData that leaves the app');
+    const infoLine = (i, level, msg) => '2026-07-17T10:' + String(Math.floor(i / 60)).padStart(2, '0') + ':' + String(i % 60).padStart(2, '0') +
+      '.000000 [runtime/x] ' + level + ' - Core: ' + msg;
+    const lateErrors = [];
+    for (let i = 0; i < 1500; i++) lateErrors.push(infoLine(i, 'INFO', 'tick ' + i));
+    for (let i = 1500; i < 1540; i++) lateErrors.push(infoLine(i, 'ERROR', 'late failure Authorization: Bearer fake.token.0001 password="fake pass-0002" from 10.9.8.7'));
+    lateErrors.push(infoLine(1540, 'ERROR', 'Cookie: XASSESSIONID=fake-session-0003'));
+    const logOut = await page.evaluate(async text => {
+      const real = navigator.clipboard.writeText;
+      let clip = null;
+      window.navigate('log-viewer', null);
+      window.logClear();
+      window.logLoadText(text, 'late-errors.log');
+      const until = async f => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 25)); };
+      await until(() => window.logReportSection(null, null));
+      const sec = window.logReportSection(null, null);
+      navigator.clipboard.writeText = t => { clip = t; return Promise.resolve(); };
+      try { window.logAnonymizeAndCopy(); await until(() => clip !== null); } finally { navigator.clipboard.writeText = real; }
+      return { clip: clip, subtitle: sec.subtitle, rows: sec.rows.length, errorRows: sec.rows.filter(r => r[1] === 'ERROR').length,
+        inOrder: sec.rows.every((r, i) => i === 0 || sec.rows[i - 1][0] <= r[0]), summary: window.mtIncidentSummary([sec], 'W') };
+    }, lateErrors.join('\n'));
+    ok('Copy anonymized leaves no token, password, cookie or address', logOut.clip && !/fake|10\.9\.8\.7/.test(logOut.clip), (logOut.clip || '').slice(-300));
+    eq('...and copies every filtered entry', (logOut.clip || '').split('\n').length, 1541);
+    ok('Incident Report counts errors beyond the first 1000 rows', /  ·  41 errors/.test(logOut.summary), logOut.summary);
+    eq('...the capped section holds all of them, in log order', logOut.rows + '/' + logOut.errorRows + '/' + logOut.inOrder, '1000/41/true');
+    ok('...and says how many rows it shows', /1541 entries \(current filter\) · 41 errors · showing 1000, errors and warnings first/.test(logOut.subtitle), logOut.subtitle);
+
+    const probe = '<u data-probe>x</u>';
+    const markupLog = [
+      '2026-07-17T10:00:00.000000 [runtime/x] TRACE - ConnectionBus_Queries: SQL@a1(T1-C1): SELECT \'' + probe + '\' FROM "m$e" WHERE a = ?',
+      '2026-07-17T10:00:00.001000 [runtime/x] TRACE - ConnectionBus_Queries: SQL@a1(T1-C1): Update param 1: ' + probe,
+      '2026-07-17T10:00:01.000000 [runtime/x] WARN - ConnectionBus_Queries: Query executed in 3 seconds and 12 milliseconds: SELECT \'' + probe + '\' FROM "m$e" WHERE a = 1'
+    ].join('\n');
+    const lqeMarkup = await page.evaluate(async text => {
+      const until = async f => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 25)); };
+      const rows = () => document.querySelectorAll('#lqe-query-list .lqe-list-item');
+      window.navigate('log-query-extractor', null);
+      window.lqeClear();
+      window.lqeLoadText(text);
+      await until(() => rows().length === 2);
+      const out = { rows: rows().length, shown: rows()[0].textContent.indexOf('<u data-probe>') !== -1, params: '' };
+      for (const row of Array.from(rows())) { row.click(); out.params += document.getElementById('lqe-params-body').textContent; }
+      out.injected = document.querySelectorAll('#panel-log-query-extractor u[data-probe]').length;
+      window.lqeSetView('stmt', document.querySelector('[onclick*="lqeSetView(\'stmt\'"]'));
+      await new Promise(r => setTimeout(r, 200));
+      out.stmtRows = rows().length;
+      out.injected += document.querySelectorAll('#panel-log-query-extractor u[data-probe]').length;
+      window.lqeSetView('exec', document.querySelector('[onclick*="lqeSetView(\'exec\'"]'));
+      return out;
+    }, markupLog);
+    ok('Query Extractor shows markup from a log as text, in rows and parameters',
+      lqeMarkup.rows === 2 && lqeMarkup.shown && lqeMarkup.params.indexOf(probe) !== -1 && lqeMarkup.stmtRows > 0, JSON.stringify(lqeMarkup));
+    eq('...and creates no element from it', lqeMarkup.injected, 0);
+
+    const wsreMarkup = await page.evaluate(async (text, probe) => {
+      const until = async f => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 25)); };
+      window.navigate('ws-rest-extractor', null);
+      window.wsreClear();
+      window.wsreLoadText(text.replace(/https?:\/\/[^\s?]+/g, m => m + '?q=' + probe.replace(/ /g, '/')));
+      await until(() => document.querySelector('#wsre-call-list .wsre-list-item'));
+      const out = { rows: document.querySelectorAll('#wsre-call-list .wsre-list-item').length,
+        shown: /<u\/data-probe>/.test(document.getElementById('wsre-call-list').textContent) };
+      out.injected = document.querySelectorAll('#panel-ws-rest-extractor u').length;
+      window.wsreSetView('endpoint', document.querySelector('[onclick*="wsreSetView(\'endpoint\'"]'));
+      await new Promise(r => setTimeout(r, 200));
+      out.injected += document.querySelectorAll('#panel-ws-rest-extractor u').length;
+      return out;
+    }, LOG, probe);
+    ok('REST & WS Extractor shows markup from a URL as text', wsreMarkup.rows > 0 && wsreMarkup.shown, JSON.stringify(wsreMarkup));
+    eq('...and creates no element from it, per call or per endpoint', wsreMarkup.injected, 0);
+
+    const rtr = (t, url, status) => '2026-07-17T' + t + ' [nginx/abc]  request="GET ' + url + ' HTTP/1.1" status="' + status +
+      '" response_size_in_bytes="10" response_time_in_seconds="0.200" remote_addr="10.0.0.1" http_x_forwarded_for="203.0.113.7" http_referer="-" http_user_agent="UA"';
+    const ngx = await page.evaluate(async text => {
+      const until = async f => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 25)); };
+      const from = Date.UTC(2026, 6, 17, 10, 0, 0), to = Date.UTC(2026, 6, 17, 11, 0, 0);
+      const realSet = window.lqeSetTimeWindow;
+      const search = document.getElementById('nx-access-search');
+      window.navigate('nginx-log', null);
+      document.getElementById('nginx-log-input').value = text;
+      await window.nginxAnalyzeLogs();
+      await until(() => window.nxStreamState.accessFiltered.length === 3);
+      const out = { all: window.nginxReportSection(null, null).total, inWindow: window.nginxReportSection(from, to) };
+      out.inWindow = out.inWindow && out.inWindow.rows.map(r => r[5]).join(',');
+      window.lqeSetTimeWindow = (a, b) => { out.sqlWindow = [a, b].map(ms => new Date(ms).toISOString().slice(11, 23)).join('-'); };
+      try { window.nginxShowInLqe(1); } finally { window.lqeSetTimeWindow = realSet; }
+      window.navigate('nginx-log', null);
+      search.value = 'matches nothing';
+      window.nginxApplyStreamFilters('access', 0);
+      await until(() => window.nxStreamState.accessFiltered.length === 0);
+      out.noMatch = window.nginxReportSection(null, null);
+      search.value = '';
+      window.nginxApplyStreamFilters('access', 0);
+      await until(() => window.nxStreamState.accessFiltered.length === 3);
+      out.dates = document.getElementById('nx-access-date-filter').options.length;
+      window.nginxClearData();
+      out.afterClear = window.nginxReportSection(null, null);
+      out.datesAfterClear = document.getElementById('nx-access-date-filter').options.length;
+      return out;
+    }, [rtr('09:00:00.100000', '/early', 500), rtr('10:30:00.500000', '/inside', 500), rtr('12:00:00.900000', '/late', 500)].join('\n'));
+    eq('Nginx: the report window applies to Mendix Cloud rtr logs', ngx.all + ' ' + ngx.inWindow, '3 /inside');
+    eq('Nginx: "SQL in window" covers the whole rtr request', ngx.sqlWindow, '10:30:00.300-10:30:00.500');
+    eq('Nginx: a filter that matches nothing puts nothing in the report', ngx.noMatch, null);
+    eq('Nginx: after Clear nothing of the old file is left for the report', ngx.afterClear, null);
+    eq('...nor in the date filter', ngx.dates + '/' + ngx.datesAfterClear, '2/1');
+
     // Service worker (audit A01): Cache Storage may hold the app's own static
     // files and nothing else, and the app must still open with the network gone.
     // The probe is a same-origin GET answered 200 that is not a static file of

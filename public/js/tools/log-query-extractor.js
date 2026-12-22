@@ -888,6 +888,7 @@ function lqeRenderRow(q) {
   if (q.type === 'INSERT') typeColor = '#2ecc71';
   if (q.type === 'DELETE') typeColor = '#e74c3c';
 
+  const esc = window.escHtml;
   const dupBadge = q.dupCount > 1
     ? `<span title="This statement was executed ${q.dupCount}× with different parameters — possible N+1 pattern" style="margin-left:4px;font-size:0.7rem;font-weight:700;color:${q.dupCount >= 10 ? 'var(--danger)' : 'var(--warning)'};background:${q.dupCount >= 10 ? 'var(--danger-subtle)' : 'var(--warning-subtle)'};padding:0 4px;border-radius:var(--r-sm)">×${q.dupCount}</span>`
     : '';
@@ -900,12 +901,12 @@ function lqeRenderRow(q) {
     <div style="display:flex;align-items:center" onclick="event.stopPropagation()">
       <input type="checkbox" title="Select for Compare (max 2)" ${lqeRowCompareChecked(q) ? 'checked' : ''} onchange="window.lqeToggleCompare('${q.sqlId}', this)">
     </div>
-    <div style="font-weight:600; color:${typeColor}; white-space:nowrap; overflow:hidden">${q.type}${dupBadge}${slowBadge}</div>
-    <div style="color:var(--text-muted); font-family:var(--font-mono); font-size:0.75rem">${q.txConn}</div>
-    <div style="color:var(--text-muted)">${q.timestamp}</div>
+    <div style="font-weight:600; color:${typeColor}; white-space:nowrap; overflow:hidden">${esc(q.type)}${dupBadge}${slowBadge}</div>
+    <div style="color:var(--text-muted); font-family:var(--font-mono); font-size:0.75rem">${esc(q.txConn)}</div>
+    <div style="color:var(--text-muted)">${esc(q.timestamp)}</div>
     <div style="color:${durColor}; font-weight:600;">${q.duration || '-'}</div>
-    <div style="color:var(--text-muted)">${q.cost || '-'}</div>
-    <div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${q.sql.replace(/"/g, '&quot;')}"><span style="font-weight:600">${lqeSmartLabel(q)}</span> <span style="color:var(--text-muted)">— ${summary}</span></div>
+    <div style="color:var(--text-muted)">${esc(q.cost || '-')}</div>
+    <div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(q.sql)}"><span style="font-weight:600">${esc(lqeSmartLabel(q))}</span> <span style="color:var(--text-muted)">— ${esc(summary)}</span></div>
     <div style="text-align:right">${q.rows}</div>
   `;
 
@@ -958,7 +959,7 @@ function lqeRenderStmtRow(g) {
     <div style="font-weight:600; color:${g.sumMs === null ? 'var(--text-muted)' : 'var(--accent)'}" title="${coverage}">${g.sumMs === null ? '–' : lqeFmtMs(g.sumMs)}</div>
     <div style="color:${g.avgMs === null ? 'var(--text-muted)' : (lqeDurationColor(g.avgMs) || 'var(--text)')}">${g.avgMs === null ? '–' : lqeFmtMs(g.avgMs)}</div>
     <div style="color:${g.maxMs === null ? 'var(--text-muted)' : (lqeDurationColor(g.maxMs) || 'var(--text)')}">${g.maxMs === null ? '–' : lqeFmtMs(g.maxMs)}</div>
-    <div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${g.sample.sql.replace(/"/g, '&quot;')}"><span style="font-weight:600">${lqeSmartLabel(g.sample)}</span> <span style="color:var(--text-muted)">— ${summary}</span></div>
+    <div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${window.escHtml(g.sample.sql)}"><span style="font-weight:600">${window.escHtml(lqeSmartLabel(g.sample))}</span> <span style="color:var(--text-muted)">— ${window.escHtml(summary)}</span></div>
   `;
 
   el.onmouseenter = () => { if (!selected) el.style.background = 'var(--bg-hover)'; };
@@ -1061,7 +1062,7 @@ function selectQuery(q) {
       tr.style.borderBottom = '1px solid var(--border)';
       tr.innerHTML = `
         <td style="padding:var(--sp-2); border-right:1px solid var(--border);">${i+1}</td>
-        <td style="padding:var(--sp-2); font-family:var(--font-mono); color:var(--accent);">${p}</td>
+        <td style="padding:var(--sp-2); font-family:var(--font-mono); color:var(--accent);">${window.escHtml(p)}</td>
       `;
       tbody.appendChild(tr);
     });

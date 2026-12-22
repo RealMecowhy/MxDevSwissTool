@@ -40,13 +40,17 @@
       var uuidRegex = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
       var ipv4Regex = /\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b/g;
       var ipv6Regex = /\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/g;
+      // Shortened form (2001:db8::1), with at least one group next to the "::".
+      var ipv6ShortRegex = /(?<![\w:.])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?(?!\w|:[\w:]|\.\d)/gi;
       var emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-      var mendixIdRegex = /\b\d{15,19}\b/g;
+      // Not after "digit + point": a HAR writes its timings with that many decimals,
+      // and replacing them would leave the file unreadable as JSON.
+      var mendixIdRegex = /\b(?<!\d\.)\d{15,19}\b/g;
       var dateRegex1 = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b/gi;
       var dateRegex2 = /\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g;
       var numRegex = /\b\d+\b/g;
       var macRegex = /\b(?:[0-9A-Fa-f]{2}[:-]){5}(?:[0-9A-Fa-f]{2})\b/g;
-      var creditCardRegex = /\b(?:4[0-9]{12}(?:[0-9]{3})?|(?:5[1-5][0-9]{2}|222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)[0-9]{12}|3[47][0-9]{13})\b/g;
+      var creditCardRegex = /\b(?<!\d\.)(?:4[0-9]{12}(?:[0-9]{3})?|(?:5[1-5][0-9]{2}|222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)[0-9]{12}|3[47][0-9]{13})\b/g;
       var jwtRegex = /\beyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*\b/g;
       var bearerRegex = /\b(?:Bearer|Basic)\s+[a-zA-Z0-9\-\._~+\/]+=*/gi;
       // AWS access key IDs: a fixed 4-letter resource prefix plus 16 uppercase
@@ -66,16 +70,33 @@
       // separate JSON fields — so neither the raw-header rule above nor the
       // label=value rule below can see them. A HAR is the densest secret-bearing
       // artefact a developer shares, and this toolkit has an analyzer for it,
-      // so the "Cookie headers" promise has to hold in this shape too. The
+      // so the "Cookie headers" promise has to hold in this shape too. The two
+      // fields may sit on separate lines: that is how Chrome writes the file. The
       // lookahead keeps the captured value at the end of the match, which is
       // what addMatches' tail-group offset requires.
-      var jsonHeaderSecretRegex = /"name"[ \t]*:[ \t]*"(?:set-cookie|cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)"[ \t]*,[ \t]*"value"[ \t]*:[ \t]*"([^"]+)(?=")/gi;
+      function jsonPairRegex(names, after) {
+        return new RegExp('"name"\\s*:\\s*"' + names + '"\\s*,\\s*"value"\\s*:\\s*"((?:[^"\\\\]|\\\\.)+)(?="' + (after || '') + ')', 'gi');
+      }
+      var jsonHeaderSecretRegex = jsonPairRegex('(?:set-cookie|cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)');
+      // The parsed cookies[] list next to those headers: any name when a cookie
+      // attribute follows, the usual session names when only name and value are there.
+      var jsonCookieRegex = jsonPairRegex('[^"]*', '\\s*,\\s*"(?:path|domain|expires|httpOnly|secure|sameSite)"');
+      var jsonSessionRegex = jsonPairRegex('(?:xassessionid|xasid|jsessionid)');
+      var jsonParamSecretRegex = jsonPairRegex('[^"]*(?:password|passwd|pwd)');
       // Generic secrets, matched by their LABEL rather than by value shape —
       // an API key has no universal shape, so anything shape-based would either
       // miss most of them or redact half the log. "authorization" is deliberately
       // absent: its value starts with "Bearer ", so this rule would mask the word
       // "Bearer" and leave the token itself exposed. bearerRegex owns that case.
-      var secretAssignRegex = /\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|secret|aws[_-]?secret[_-]?access[_-]?key|private[_-]?key|password|passwd|pwd)["']?[ \t]*[:=][ \t]*["']?([^\s"',;&}]{4,})/gi;
+      // No word boundary in front: DB_PASSWORD and DatabasePassword count too.
+      // The \\* before a quote is for JSON inside JSON (a HAR's postData.text),
+      // where every quote is escaped.
+      var secretLabel = '(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|secret|aws[_-]?secret[_-]?access[_-]?key|private[_-]?key|password|passwd|pwd)\\\\*["\']?[ \\t]*';
+      // A quoted value runs to the quote that opened it (same escaping), so it may
+      // hold spaces, commas and escaped quotes. After "=" a quote followed by a
+      // separator closes the string around the label ("…?password=") instead.
+      var secretQuotedRegex = new RegExp(secretLabel + '(?::|=(?![ \\t]*\\\\*["\'](?:[\\s,}\\])]|$)))[ \\t]*(\\\\*)(["\'])((?:(?!(?<!\\\\)\\1\\2)[^\\r\\n])+)', 'gi');
+      var secretAssignRegex = new RegExp(secretLabel + '[:=][ \\t]*(?!(?:true|false|null)\\b)((?:[^\\s"\',;&}\\\\]|\\\\(?!\\\\*["\'])){4,})', 'gi');
 
       var keywordsList = opts.keywords && opts.keywords.trim()
         ? opts.keywords.split(',').map(function(k) { return k.trim(); }).filter(function(k) { return k.length > 0; }).sort(function(a, b) { return b.length - a.length; })
@@ -143,6 +164,10 @@
           addMatches(urlPasswordRegex, 'URL_PASSWORD', 'auth', null, 1);
           addMatches(cookieRegex, 'COOKIE', 'auth', null, 1);
           addMatches(jsonHeaderSecretRegex, 'HEADER_SECRET', 'auth', null, 1);
+          addMatches(jsonCookieRegex, 'COOKIE', 'auth', null, 1);
+          addMatches(jsonSessionRegex, 'COOKIE', 'auth', null, 1);
+          addMatches(jsonParamSecretRegex, 'SECRET', 'auth', null, 1);
+          addMatches(secretQuotedRegex, 'SECRET', 'auth', null, 3);
           addMatches(secretAssignRegex, 'SECRET', 'auth', null, 1);
           addMatches(jwtRegex, 'JWT_TOKEN', 'auth');
           addMatches(bearerRegex, 'AUTH_TOKEN', 'auth');
@@ -151,6 +176,7 @@
         if (opts.ip) {
           addMatches(ipv4Regex, 'IP', 'ip');
           addMatches(ipv6Regex, 'IP', 'ip');
+          addMatches(ipv6ShortRegex, 'IP', 'ip', function (s) { return s !== '::'; });
         }
         if (opts.email) addMatches(emailRegex, 'EMAIL', 'email');
         if (opts.mac) addMatches(macRegex, 'MAC', 'mac');
@@ -165,7 +191,8 @@
         if (keywordsList.length > 0) {
           for (var ki = 0; ki < keywordsList.length; ki++) {
             var kwEscaped = escRegex(keywordsList[ki]);
-            var kwRegex = new RegExp('\\b' + kwEscaped + '\\b', 'gi');
+            // Whole words, by Unicode letters: \b treats Ł or ć as punctuation.
+            var kwRegex = new RegExp('(?<![\\p{L}\\p{N}_])' + kwEscaped + '(?![\\p{L}\\p{N}_])', 'giu');
             addMatches(kwRegex, 'REDACTED', 'keywords');
           }
         }

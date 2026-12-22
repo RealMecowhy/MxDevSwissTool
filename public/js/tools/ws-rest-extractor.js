@@ -667,15 +667,16 @@ function wsreRenderRow(c) {
   const toBadge = c.timeoutSuspect
     ? '<span title="No response logged and a client timeout of ' + c.timeoutSec + 's was configured — possible client timeout" style="margin-left:4px;color:var(--danger);cursor:help">⏱</span>'
     : '';
-  const endpoint = wsreEndpoint(c);
+  const esc = window.escHtml;
+  const endpoint = esc(wsreEndpoint(c));
 
   el.innerHTML =
-    '<div style="color:var(--text-muted); font-family:var(--font-mono); font-size:0.75rem;" title="' + (c.startTs || '') + '">' + timeShort + '</div>' +
+    '<div style="color:var(--text-muted); font-family:var(--font-mono); font-size:0.75rem;" title="' + esc(c.startTs || '') + '">' + esc(timeShort) + '</div>' +
     '<div style="font-weight:600; color:' + badge.color + '; white-space:nowrap;" title="' + badge.title + '">' + badge.label + '</div>' +
-    '<div style="font-weight:600;">' + c.method + uncBadge + toBadge + '</div>' +
+    '<div style="font-weight:600;">' + esc(c.method) + uncBadge + toBadge + '</div>' +
     '<div>' + wsreStatusHtml(c) + '</div>' +
     '<div style="color:var(--accent); font-weight:600;">' + (c.durationMs !== null ? wsreFmtMs(c.durationMs) : '-') + '</div>' +
-    '<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="' + endpoint.replace(/"/g, '&quot;') + '">' + endpoint + '</div>';
+    '<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="' + endpoint + '">' + endpoint + '</div>';
 
   el.onmouseenter = () => { if (!wsreRowSelected(c)) el.style.background = 'var(--bg-hover)'; };
   el.onmouseleave = () => { if (!wsreRowSelected(c)) el.style.background = 'transparent'; };
@@ -709,7 +710,7 @@ function wsreRenderEndpointRow(g) {
   const coverage = g.timedCount
     ? g.timedCount + ' of ' + g.count + ' call(s) have a paired response and therefore a duration'
     : 'No response was found in the log for any of these calls — the log carries no duration for this endpoint';
-  const methods = Array.from(g.methods).join(', ');
+  const methods = window.escHtml(Array.from(g.methods).join(', '));
 
   el.innerHTML =
     '<div style="font-weight:600; color:' + countColor + '">×' + g.count + unansweredBadge + '</div>' +
@@ -717,7 +718,7 @@ function wsreRenderEndpointRow(g) {
     '<div>' + (g.avgMs === null ? '<span style="color:var(--text-muted)">–</span>' : wsreFmtMs(g.avgMs)) + '</div>' +
     '<div>' + (g.maxMs === null ? '<span style="color:var(--text-muted)">–</span>' : wsreFmtMs(g.maxMs)) + '</div>' +
     '<div style="font-weight:600; color:' + (g.errors ? 'var(--danger)' : 'var(--text-muted)') + '">' + (g.errors || '–') + '</div>' +
-    '<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="' + (methods + ' ' + g.endpoint).replace(/"/g, '&quot;') + '"><span style="color:var(--text-muted)">' + methods + '</span> ' + window.escHtml(g.endpoint) + '</div>';
+    '<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="' + methods + ' ' + window.escHtml(g.endpoint) + '"><span style="color:var(--text-muted)">' + methods + '</span> ' + window.escHtml(g.endpoint) + '</div>';
 
   el.onmouseenter = () => { if (!selected) el.style.background = 'var(--bg-hover)'; };
   el.onmouseleave = () => { if (!selected) el.style.background = 'transparent'; };

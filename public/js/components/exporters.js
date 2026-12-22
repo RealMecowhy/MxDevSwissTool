@@ -154,8 +154,9 @@
     if (logSec && logSec.columns) {
       const lvlIdx = logSec.columns.indexOf('Level');
       if (lvlIdx !== -1) {
-        let errs = 0;
-        logSec.rows.forEach(function (r) { if (r[lvlIdx] === 'ERROR' || r[lvlIdx] === 'CRITICAL') errs++; });
+        // The section carries at most 1000 rows but counts errors over all of them.
+        let errs = logSec.errors;
+        if (errs == null) errs = logSec.rows.filter(function (r) { return r[lvlIdx] === 'ERROR' || r[lvlIdx] === 'CRITICAL'; }).length;
         bits.push(errs + ' error' + (errs === 1 ? '' : 's'));
       }
     }
@@ -244,6 +245,7 @@
       mask: function (v) {
         if (typeof v !== 'string' || !v) return v;
         const out = masker.maskChunk(v, true).anon;
+        if (out.charAt(out.length - 1) !== '…') return out;
         // A cell the tool cut short ends in the first half of some value — an
         // address without its domain matches no rule. It cannot be classified,
         // so the cut fragment goes; a fragment that is already a placeholder stays.

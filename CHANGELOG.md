@@ -14,6 +14,42 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## v1.77.0 — 2026-12-22
+
+**What is labelled anonymized is anonymized, and a report counts every error.**
+Fixes only, found by running the tool on real captures and logs.
+
+### Fixed
+
+- **Anonymizer: secrets inside a HAR.** The password a Mendix login carries in
+  its request body stayed readable, because the quotes around it are escaped
+  there. In a HAR saved by Chrome the `Cookie`, `Authorization` and token headers
+  stayed too: name and value sit on separate lines, which the rule did not
+  expect. Both are masked now, together with the parsed cookie list. If you
+  shared a HAR anonymized with an earlier version, check it for these.
+- **Anonymizer: a masked HAR is valid JSON again.** The long decimals of the
+  timings were taken for Mendix object IDs.
+- **Anonymizer: a quoted secret is masked whole.** `"password": "two words"` used
+  to keep part of the value or all of it. `DB_PASSWORD=`, `DatabasePassword:` and
+  similar names now count as secrets.
+- **Anonymizer: keywords that start or end with a letter such as Ł or ć** are
+  found, and so are shortened IPv6 addresses (`2001:db8::1`).
+- **Log Viewer: *Copy anonymized* uses the Anonymizer's rules.** It had five of
+  its own and left tokens, passwords and cookies in the copied text. The same
+  value now gets the same placeholder (`[EMAIL-1]`), as in the other exports.
+- **Incident Report counts every error in the window.** Only the first 1,000 log
+  entries were counted, so a report could say "0 errors" while the log had them.
+  When there are more entries than that, errors and warnings are kept first.
+- **Log Query Extractor and REST & WS Extractor show log text as text.** HTML in
+  a statement, a bound parameter or a URL was inserted into the page.
+- **Nginx: *Clear* also empties what the Incident Report reads,** and the list of
+  dates. Requests of the cleared file could end up in the next report. A stream
+  filter that matches nothing now adds nothing, instead of everything.
+- **Nginx: the time window works for Mendix Cloud router logs,** in the Incident
+  Report and in *SQL in window*.
+
+---
+
 ## v1.76.0 — 2026-10-18
 
 *This release also carries v1.75.0, v1.74.0 and v1.73.0 below, which were not

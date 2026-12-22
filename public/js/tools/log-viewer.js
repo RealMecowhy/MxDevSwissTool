@@ -840,22 +840,35 @@ function logReportSection(fromMs, toMs) {
   if (!logAllEntries.length) return null;
   // WYSIWYG: mirror the stream's current filter (levels, search, node, time), not
   // a fixed warnings/errors subset of the whole file.
-  const rows = [];
-  let firstMs = Infinity, lastMs = -Infinity, total = 0;
+  const inWin = [];
+  let firstMs = Infinity, lastMs = -Infinity, errors = 0;
   for (let i = 0; i < logFilteredEntries.length; i++) {
     const e = logFilteredEntries[i];
     const ms = mtTsToMs(e.ts);
     if (fromMs != null && !isNaN(ms) && ms < fromMs) continue;
     if (toMs != null && !isNaN(ms) && ms > toMs) continue;
-    total++;
     if (!isNaN(ms)) { if (ms < firstMs) firstMs = ms; if (ms > lastMs) lastMs = ms; }
-    if (rows.length < 1000) rows.push([e.ts, e.level, e.node, e.msg.split('\n')[0]]);
+    if (e.level === 'ERROR' || e.level === 'CRITICAL') errors++;
+    inWin.push(e);
   }
+  const total = inWin.length;
   if (total === 0) return null;
+  // Over the cap, errors get in first, then warnings, then the rest; the rows
+  // themselves stay in log order.
+  const cap = 1000;
+  let picked = inWin;
+  if (total > cap) {
+    const rank = e => (e.level === 'ERROR' || e.level === 'CRITICAL') ? 0 : (e.level === 'WARN' || e.level === 'WARNING') ? 1 : 2;
+    const byRank = [[], [], []];
+    inWin.forEach((e, i) => byRank[rank(e)].push(i));
+    picked = byRank[0].concat(byRank[1], byRank[2]).slice(0, cap).sort((a, b) => a - b).map(i => inWin[i]);
+  }
+  const rows = picked.map(e => [e.ts, e.level, e.node, e.msg.split('\n')[0]]);
   return {
     id: 'log-viewer', title: 'Log Viewer — log entries',
-    subtitle: total + ' entr' + (total === 1 ? 'y' : 'ies') + ' (current filter)' + (rows.length < total ? ' · showing first ' + rows.length : ''),
-    columns: ['Time', 'Level', 'Node', 'Message'], rows: rows, total: total,
+    subtitle: total + ' entr' + (total === 1 ? 'y' : 'ies') + ' (current filter) · ' + errors + ' error' + (errors === 1 ? '' : 's') +
+      (rows.length < total ? ' · showing ' + rows.length + ', errors and warnings first' : ''),
+    columns: ['Time', 'Level', 'Node', 'Message'], rows: rows, total: total, errors: errors,
     firstMs: firstMs === Infinity ? null : firstMs, lastMs: lastMs === -Infinity ? null : lastMs
   };
 }
@@ -2856,24 +2869,18 @@ function logAnonymizeAndCopy() {
     window.mtToast('No logs to anonymize.', 'warning');
     return;
   }
-  const rawText = logFilteredEntries.map(e => e.raw).join('\n');
-  let anonymized = rawText;
-  
-  // 1. UUIDs
-  anonymized = anonymized.replace(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g, '[UUID]');
-  
-  // 2. IPs
-  anonymized = anonymized.replace(/\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b/g, '[IP]');
-  anonymized = anonymized.replace(/\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/g, '[IP]');
-  
-  // 3. Emails
-  anonymized = anonymized.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[EMAIL]');
-  
-  // 4. Mendix IDs
-  anonymized = anonymized.replace(/\b\d{15,19}\b/g, '[MENDIX_ID]');
-  
-  copyToClipboard(anonymized);
-  window.mtToast(`Anonymized and copied ${logFilteredEntries.length} filtered log entries to clipboard!`, 'success');
+  showLoader('Anonymizing logs...');
+  // Same rules as every other export (anonymizer-core.js). Deferred so the
+  // loader is painted before the masking blocks the thread.
+  setTimeout(() => {
+    try {
+      const rows = window.mtAnonymizeRows(logFilteredEntries.map(e => [e.raw]));
+      copyToClipboard(rows.map(r => r[0]).join('\n'));
+      window.mtToast(`Anonymized and copied ${rows.length} filtered log entries to clipboard!`, 'success');
+    } finally {
+      hideLoader();
+    }
+  }, 50);
 }
 
 function logSendToAnonymizer() {

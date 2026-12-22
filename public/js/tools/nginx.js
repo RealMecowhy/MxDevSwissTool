@@ -448,6 +448,13 @@ function nginxClearData() {
   window.nginxLoadedText = null;
   window.nginxParsedLogs = [];
   window.nginxFilter = { hour: null, ip: null, url: null };
+  // The filtered lists feed the Incident Report; the date lists name the days of
+  // the cleared file and would filter the next one.
+  Object.assign(window.nxStreamState, { accessFiltered: [], errorFiltered: [], accessVisible: 0, errorVisible: 0 });
+  ['nx-access-date-filter', 'nx-error-date-filter'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) sel.innerHTML = '<option value="">All dates</option>';
+  });
   history.replaceState({ nginxFilterState: { ...window.nginxFilter } }, "");
   document.getElementById('nginx-log-input').value = '';
   document.getElementById('nginx-results').style.display = 'none';
@@ -1297,11 +1304,13 @@ window.nginxToggleErrorLevel = nginxToggleErrorLevel;
 window.nginxApplyStreamFilters = nginxApplyStreamFilters;
 
 // Parses an Nginx access-log timestamp ("18/Jul/2026:09:14:22 +0000") to epoch ms.
+// Mendix Cloud rtr logs write ISO time in UTC, which the shared reader takes.
 const NGINX_MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
 function nginxDateToMs(d) {
   if (!d) return NaN;
   const m = String(d).match(/(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2})\s*([+-]\d{4})?/);
-  if (!m || NGINX_MONTHS[m[2]] === undefined) return NaN;
+  if (!m) return mtTsToMs(d);
+  if (NGINX_MONTHS[m[2]] === undefined) return NaN;
   const base = Date.UTC(+m[3], NGINX_MONTHS[m[2]], +m[1], +m[4], +m[5], +m[6]);
   if (m[7]) { const off = (m[7][0] === '-' ? -1 : 1) * (parseInt(m[7].slice(1, 3), 10) * 60 + parseInt(m[7].slice(3, 5), 10)); return base - off * 60000; }
   return base;
@@ -1310,7 +1319,10 @@ function nginxDateToMs(d) {
 window.nginxShowInLqe = function(index) {
   const log = window.nxStreamState.accessFiltered[index];
   if (!log) return;
-  const endTs = nginxDateToMs(log.date);
+  // An rtr line opens with its time including the fraction; `date` drops it, and
+  // the window would end before the SQL of a short request.
+  const isoTs = mtTsToMs(log.rawLine);
+  const endTs = isNaN(isoTs) ? nginxDateToMs(log.date) : isoTs;
   if (isNaN(endTs)) { window.mtToast('Invalid date format in log entry.', 'error'); return; }
   const startTs = endTs - ((log.time || 0) * 1000);
   
@@ -1320,15 +1332,12 @@ window.nginxShowInLqe = function(index) {
   }
 };
 
-// Incident Report source: the access stream's current filtered entries (falls back
-// to all parsed logs before the stream is filtered once), optionally narrowed to
-// [fromMs, toMs]. Error responses (status ≥ 400) lead; if none, the busiest window
+// Incident Report source: the access stream's current filtered entries, optionally
+// narrowed to [fromMs, toMs]. Error responses (status ≥ 400) lead; if none, the busiest window
 // still shows traffic for context. Returns null when empty (data-driven rule).
 window.nginxReportSection = function(fromMs, toMs) {
-  // WYSIWYG: mirror the access stream's current filter when it holds rows; fall
-  // back to the full parsed set (e.g. before the stream has been filtered once).
-  const filtered = window.nxStreamState && window.nxStreamState.accessFiltered;
-  const logs = (filtered && filtered.length) ? filtered : (window.nginxParsedLogs || []);
+  // WYSIWYG: a filter that matches nothing contributes nothing.
+  const logs = window.nxStreamState.accessFiltered;
   if (!logs.length) return null;
   let firstMs = Infinity, lastMs = -Infinity;
   const inWin = logs.filter(function (e) {

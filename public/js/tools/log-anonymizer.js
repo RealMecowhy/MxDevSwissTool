@@ -250,6 +250,12 @@ function anonymizeProcess() {
         if (end < totalLength) {
           var nl = rawText.indexOf('\n', end);
           end = nl !== -1 ? nl + 1 : totalLength;
+          // An indented HAR keeps a header's name and value on two lines; cutting
+          // between them would hide the value from the rule that reads both.
+          while (end < totalLength && rawText.substring(rawText.lastIndexOf('\n', end - 2) + 1, end).indexOf('"name"') !== -1) {
+            nl = rawText.indexOf('\n', end);
+            end = nl !== -1 ? nl + 1 : totalLength;
+          }
         }
 
         var chunk = rawText.substring(start, end);

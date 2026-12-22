@@ -1833,6 +1833,69 @@ async function runAnonTests() {
   r = await anonRun('AKIAIOSFODNN7EXAMPLE api_key=abcd1234efgh');
   eq('anon: both secrets are counted under `auth`', r.stats.auth, 2);
 
+  // 9b. Secrets inside a HAR (wave 44). The Mendix `login` action carries the
+  // password in postData.text — JSON inside JSON, so its quotes are escaped —
+  // and Chrome writes the file indented, with name and value on separate lines.
+  const loginBody = JSON.stringify({ action: 'login', params: { username: 'jan.k', password: 'FAKE, pass;"0001"!' } });
+  const harText = JSON.stringify({ log: { entries: [{
+    time: 99.123456789012345,
+    request: {
+      headers: [{ name: 'Cookie', value: 'XASSESSIONID=fake-session-0001; q="fake-session-0002"' }, { name: 'X-Csrf-Token', value: 'fake-csrf-0001' }, { name: 'Accept', value: 'text/html' }],
+      cookies: [{ name: 'shopUser', value: 'fake-cookie-0001', path: '/', httpOnly: true }, { name: 'XASSESSIONID', value: 'fake-cookie-0002' }],
+      postData: { mimeType: 'application/json', text: loginBody, params: [{ name: 'password', value: 'fake-param-0001' }] }
+    }
+  }] } }, null, 2);
+  for (const shape of [['indented', harText], ['one line', JSON.stringify(JSON.parse(harText))]]) {
+    r = await anonRun(shape[1], UI_DEFAULTS);
+    ok('anon HAR (' + shape[0] + '): no password, session or token value is left',
+      !/FAKE|0001|0002/.test(r.visible), r.visible);
+    let har = null;
+    try { har = JSON.parse(r.visible).log.entries[0]; } catch (e) { /* asserted below */ }
+    ok('anon HAR (' + shape[0] + '): the result is still valid JSON', har !== null, r.visible);
+    const login = har ? JSON.parse(har.request.postData.text) : { params: {} };
+    ok('anon HAR (' + shape[0] + '): the login body still opens, only the password is replaced',
+      login.action === 'login' && login.params.username === 'jan.k' && login.params.password === '[SECRET]', JSON.stringify(login));
+    ok('anon HAR (' + shape[0] + '): other headers and timings stay',
+      har && har.request.headers[2].value === 'text/html' && har.time > 99, r.visible);
+  }
+  // A header split by the worker's 256 KB cut must be masked too.
+  const harFiller = Array(256 * 1024 - 30).fill('x').join('');
+  r = await anonRun(harFiller + '\n    "name": "Cookie",\n    "value": "fake-cookie-0003"\n  }\n' + 'tail');
+  ok('anon HAR: a name/value pair is never split between two chunks', r.visible.indexOf('fake-cookie-0003') === -1, r.visible.slice(-120));
+
+  // 9c. Quoted secrets are masked whole, whatever characters they contain.
+  for (const c of [
+    ['"password":"a b,c;d&e}f"', '"password":"[SECRET]"'],
+    ["password='two words'", "password='[SECRET]'"],
+    ['{"password":"ab\\"cd","user":"bob"}', '{"password":"[SECRET]","user":"bob"}'],
+    ['{"password":"","user":"bob"}', '{"password":"","user":"bob"}'],
+    ['{"url":"https://x.example/?password=","next":"kept"}', '{"url":"https://x.example/?password=","next":"kept"}'],
+    ['{"text":"user=bob&password=abcd1234"}', '{"text":"user=bob&password=[SECRET]"}'],
+    ['{"text":"{\\"q\\":\\"password=abcd1234\\"}"}', '{"text":"{\\"q\\":\\"password=[SECRET]\\"}"}'],
+    ['{"isPassword":false,"password":null}', '{"isPassword":false,"password":null}'],
+    ['DB_PASSWORD=abcd1234', 'DB_PASSWORD=[SECRET]'],
+    ['DatabasePassword: abcd1234', 'DatabasePassword: [SECRET]'],
+    ['spring.datasource.password=abcd1234', 'spring.datasource.password=[SECRET]']
+  ]) {
+    r = await anonRun(c[0]);
+    eq('anon secret: ' + c[0], r.visible, c[1]);
+  }
+
+  // 9d. Keywords with letters outside ASCII, and shortened IPv6 (wave 44).
+  r = await anonRun('Łukasz wysłał Zażółć do ŁUKASZ, a Łukaszewski nie', { keywords: 'Łukasz, Zażółć' });
+  eq('anon: keywords starting or ending with a Polish letter are found, longer words are not',
+    r.visible, '[REDACTED] wysłał [REDACTED] do [REDACTED], a Łukaszewski nie');
+  r = await anonRun('acme and Acme Corp. but not acmeshop', { keywords: 'acme' });
+  eq('anon: ASCII keywords keep whole-word matching', r.visible, '[REDACTED] and [REDACTED] Corp. but not acmeshop');
+  r = await anonRun('from 2001:db8::ff00:42:8329, fe80::1%eth0 and ::1. Next 2001:db8::7: refused', { ip: true });
+  eq('anon: shortened IPv6 is masked', r.visible, 'from [IP], [IP]%eth0 and [IP]. Next [IP]: refused');
+  r = await anonRun("at 10:20:30 cast 'x'::text and a::date in Foo::Bar /* :::: ::: */ [::]:8080 ::ffff:10.1.2.3", { ip: true });
+  eq('anon: times, casts and scopes are not IPv6', r.visible, "at 10:20:30 cast 'x'::text and a::date in Foo::Bar /* :::: ::: */ [::]:8080 ::ffff:[IP]");
+
+  // 9e. The digits after a decimal point are not an object ID or a card.
+  r = await anonRun('{"time": 99.123456789012345, "obj": "17732923532771331"}', UI_DEFAULTS);
+  eq('anon: a long decimal fraction is not a Mendix ID', r.visible, '{"time": 99.123456789012345, "obj": "[MENDIX_ID]"}');
+
   // 10. Plain mode (the export path): the same text the worker produces once
   // the viewer markers are stripped, and no marked copy of the original.
   const plainIn = 'user bob@example.com api_key=abcd1234efgh from 10.1.2.3\nCookie: sid=xyz';
@@ -1995,6 +2058,8 @@ const jvmSecWithDeadlock = {
 
 ok('summary: counts errors+critical from Log Viewer, not warnings',
   summarize([logSecWithLevels], 'W1 → W2').indexOf('2 errors') !== -1);
+ok('summary: a capped section reports the errors it counted, not the rows it holds',
+  summarize([Object.assign({}, logSecWithLevels, { errors: 40 })], 'W').indexOf('40 errors') !== -1);
 ok('summary: counts LQE queries over 1s as slow',
   summarize([lqeSecWithDurations], 'W').indexOf('2 slow queries (>1s)') !== -1);
 ok('summary: pulls WSRE failed-call count from its own subtitle',
