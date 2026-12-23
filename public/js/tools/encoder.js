@@ -97,16 +97,19 @@ function encOnInput() {
   encAutoDetect();
 }
 
+// The tab is the user's choice, so the detection only says what the text looks like.
 function encAutoDetect() {
   if (encFileBuffer) return;
   const val = document.getElementById('enc-input').value;
   const detected = encDetectType(val);
   if (!detected) { encSetStatus(''); return; }
-  const switched = detected !== encMode;
-  if (switched) encActivateTab(detected);
-  encDecode();
   const label = detected === 'base64' ? 'Base64' : 'URL encoding';
-  encSetStatus(switched ? `Detected ${label} — switched tab and decoded automatically.` : `Auto-decoded (${label} detected).`);
+  if (detected !== encMode) {
+    encSetStatus(`This looks like ${label}. To decode it, choose the ${detected === 'base64' ? 'Base64' : 'URL Encode'} tab and paste it there.`);
+    return;
+  }
+  encDecode();
+  encSetStatus(`Auto-decoded (${label} detected).`);
 }
 
 function encEncode() {
@@ -119,6 +122,7 @@ function encEncode() {
     else o=i.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
   } catch(e){o='Error: '+e.message;}
   document.getElementById('enc-output').value=o;
+  encSetStatus('');
 }
 
 function encDecode() {

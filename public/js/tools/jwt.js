@@ -29,6 +29,22 @@ function jwtClaimCell(key) {
   return desc ? '<span title="' + escHtml(desc) + '" style="border-bottom:1px dotted var(--text-muted);cursor:help">' + escHtml(key) + '</span>' : escHtml(key);
 }
 
+// Roles often sit inside an object (Keycloak: realm_access.roles), so objects and lists show as JSON.
+function jwtClaimText(v) { return v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v); }
+
+// Seconds since the epoch, or null when the token has no such claim.
+function jwtClaimTime(v) {
+  const n = (typeof v === 'number' || typeof v === 'string') && v !== '' ? Number(v) : NaN;
+  return isFinite(n) ? n : null;
+}
+
+// Pure. What the time claims say at `now` (seconds): expired, early (before nbf), no-exp or valid.
+function jwtTimeState(payload, now) {
+  const exp = jwtClaimTime(payload.exp), nbf = jwtClaimTime(payload.nbf);
+  const state = exp !== null && now > exp ? 'expired' : nbf !== null && now < nbf ? 'early' : exp === null ? 'no-exp' : 'valid';
+  return { state: state, exp: exp, nbf: nbf, iat: jwtClaimTime(payload.iat) };
+}
+
 function jwtDecode() {
   const token = document.getElementById('jwt-input').value.trim();
   const resultEl = document.getElementById('jwt-result'), visualEl = document.getElementById('jwt-visual');
@@ -40,22 +56,28 @@ function jwtDecode() {
   try {
     const header = jwtBase64UrlDecodeJson(parts[0]), payload = jwtBase64UrlDecodeJson(parts[1]);
     if (!header || !payload) throw new Error('Invalid JWT structure');
-    document.getElementById('jwt-header-table').innerHTML = '<tr><th>Claim</th><th>Value</th></tr>'+Object.entries(header).map(([k,v])=>'<tr><td>'+jwtClaimCell(k)+'</td><td>'+escHtml(String(v))+'</td></tr>').join('');
+    document.getElementById('jwt-header-table').innerHTML = '<tr><th>Claim</th><th>Value</th></tr>'+Object.entries(header).map(([k,v])=>'<tr><td>'+jwtClaimCell(k)+'</td><td>'+escHtml(jwtClaimText(v))+'</td></tr>').join('');
     const tsF=['exp','iat','nbf'];
     document.getElementById('jwt-payload-table').innerHTML = '<tr><th>Claim</th><th>Value</th></tr>'+Object.entries(payload).map(([k,v])=>{
-      let d=escHtml(String(v));
+      let d=escHtml(jwtClaimText(v));
       if (tsF.includes(k)&&typeof v==='number') d+=' <span style="color:var(--text-muted);font-size:.72em">('+new Date(v*1000).toISOString()+')</span>';
       return '<tr><td>'+jwtClaimCell(k)+'</td><td>'+d+'</td></tr>';
     }).join('');
-    const now=Date.now()/1000, iat=payload.iat||0, exp=payload.exp, statusEl=document.getElementById('jwt-status-banner'), timelineEl=document.getElementById('jwt-timeline');
-    if (exp) {
-      const isExp=now>exp, total=exp-iat, elapsed=now-iat, pct=Math.min(100,Math.max(0,(elapsed/total)*100));
+    const now=Date.now()/1000, time=jwtTimeState(payload, now), iat=time.iat, exp=time.exp, statusEl=document.getElementById('jwt-status-banner'), timelineEl=document.getElementById('jwt-timeline');
+    if (time.state==='early') {
+      statusEl.innerHTML = '<div class="notice notice-warning"><strong>Token Not Valid Yet</strong> &mdash; its nbf claim starts it in '+Math.ceil((time.nbf-now)/60)+' min ('+new Date(time.nbf*1000).toLocaleString()+')</div>';
+    } else if (exp !== null) {
+      const isExp=time.state==='expired';
       statusEl.innerHTML = isExp
         ? '<div class="notice notice-error"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;flex-shrink:0"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg><strong>Token Expired</strong> &mdash; expired '+Math.round((now-exp)/60)+' minutes ago</div>'
         : '<div class="notice notice-success"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;flex-shrink:0"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg><strong>Token Valid</strong> &mdash; expires in '+Math.round((exp-now)/60)+' min ('+new Date(exp*1000).toLocaleString()+')</div>';
-      timelineEl.innerHTML = '<div style="display:flex;justify-content:space-between;font-size:.72rem;color:var(--text-muted)"><span>Issued: '+new Date(iat*1000).toLocaleString()+'</span><span>Expires: '+new Date(exp*1000).toLocaleString()+'</span></div><div class="jwt-progress-track"><div class="jwt-progress-bar '+(isExp?'expired':'valid')+'" style="width:'+pct+'%"></div></div><div style="font-size:.72rem;color:var(--text-secondary)">Lifetime: '+Math.round(total/60)+' min &mdash; '+(isExp?'EXPIRED':Math.round((1-pct/100)*100)+'% remaining')+'</div>';
     } else {
       statusEl.innerHTML = '<div class="notice notice-info"><span>No expiry claim (exp) found in token</span></div>';
+    }
+    if (exp !== null) {
+      const isExp=time.state==='expired', total=exp-iat, elapsed=now-iat, pct=Math.min(100,Math.max(0,(elapsed/total)*100));
+      timelineEl.innerHTML = '<div style="display:flex;justify-content:space-between;font-size:.72rem;color:var(--text-muted)"><span>Issued: '+(iat===null?'not in the token (no iat claim)':new Date(iat*1000).toLocaleString())+'</span><span>Expires: '+new Date(exp*1000).toLocaleString()+'</span></div>'+(iat===null?'':'<div class="jwt-progress-track"><div class="jwt-progress-bar '+(isExp?'expired':'valid')+'" style="width:'+pct+'%"></div></div><div style="font-size:.72rem;color:var(--text-secondary)">Lifetime: '+Math.round(total/60)+' min &mdash; '+(isExp?'EXPIRED':Math.round((1-pct/100)*100)+'% remaining')+'</div>');
+    } else {
       timelineEl.innerHTML = '';
     }
     resultEl.style.display='block';
@@ -193,6 +215,8 @@ window.jwtVerifySignature = jwtVerifySignature;
 window.jwtCompareTokens = jwtCompareTokens;
 window.jwtBase64UrlDecodeJson = jwtBase64UrlDecodeJson;
 window.jwtClaimCell = jwtClaimCell;
+window.jwtClaimText = jwtClaimText;
+window.jwtTimeState = jwtTimeState;
 window.jwtSelectJwk = jwtSelectJwk;
 
 export function init() {}

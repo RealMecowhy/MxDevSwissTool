@@ -48,11 +48,13 @@ function mdUrlKind(url){
 function parseMarkdown(md, imageAllowed){
   if(!md)return'';
   let h=escHtml(md);
-  h=h.replace(/```[\w]*\n?([\s\S]*?)```/g,(_,c)=>'<pre><code>'+c.trim()+'</code></pre>');
+  // Code is taken out before the other rules and put back at the end, so that they leave it as typed.
+  const code=[];
+  const keep=html=>'<\u0000'+(code.push(html)-1)+'>';
+  h=h.replace(/\u0000/g,'').replace(/```[\w]*\n?([\s\S]*?)```|`(.+?)`/g,(_,block,inline)=>keep(inline===undefined?'<pre><code>'+block.trim()+'</code></pre>':'<code>'+inline+'</code>'));
   h=h.replace(/^###### (.+)$/gm,'<h6>$1</h6>').replace(/^##### (.+)$/gm,'<h5>$1</h5>').replace(/^#### (.+)$/gm,'<h4>$1</h4>').replace(/^### (.+)$/gm,'<h3>$1</h3>').replace(/^## (.+)$/gm,'<h2>$1</h2>').replace(/^# (.+)$/gm,'<h1>$1</h1>');
   h=h.replace(/^---$/gm,'<hr>');
   h=h.replace(/\*\*\*(.+?)\*\*\*/g,'<strong><em>$1</em></strong>').replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/\*(.+?)\*/g,'<em>$1</em>').replace(/__(.+?)__/g,'<strong>$1</strong>').replace(/_(.+?)_/g,'<em>$1</em>');
-  h=h.replace(/`(.+?)`/g,'<code>$1</code>');
   // A link or image with a scheme outside the allowed ones stays as typed.
   h=h.replace(/!\[([^\]]*)\]\(([^)]+)\)/g,(m,alt,url)=>{
     const kind=mdUrlKind(url);
@@ -63,11 +65,11 @@ function parseMarkdown(md, imageAllowed){
   h=h.replace(/^&gt; (.+)$/gm,'<blockquote>$1</blockquote>');
   h=h.replace(/^(\s*)[*-] (.+)$/gm,'<li>$2</li>').replace(/(<li>.*<\/li>\n?)+/g,m=>'<ul>'+m+'</ul>');
   h=h.replace(/^\d+\. (.+)$/gm,'<li>$1</li>');
-  h=h.replace(/\|(.+)\|\n\|[-| :]+\|\n((?:\|.+\|\n?)+)/g,(_,header,body)=>{const ths=header.split('|').filter(s=>s.trim()).map(s=>'<th>'+s.trim()+'</th>').join('');const rows=body.trim().split('\n').map(row=>'<tr>'+row.split('|').filter(s=>s.trim()).map(s=>'<td>'+s.trim()+'</td>').join('')+'</tr>').join('');return '<table><thead><tr>'+ths+'</tr></thead><tbody>'+rows+'</tbody></table>';});
+  h=h.replace(/\|(.+)\|\n\|[-| :]+\|\n((?:\|.+\|\n?)+)/g,(_,header,body)=>{const ths=header.split('|').map(s=>'<th>'+s.trim()+'</th>').join('');const rows=body.trim().split('\n').map(row=>'<tr>'+row.slice(1,-1).split('|').map(s=>'<td>'+s.trim()+'</td>').join('')+'</tr>').join('');return '<table><thead><tr>'+ths+'</tr></thead><tbody>'+rows+'</tbody></table>';});
   h=h.replace(/\n\n(?!<)/g,'</p><p>');
   if(!h.startsWith('<'))h='<p>'+h;
   if(!h.endsWith('>'))h=h+'</p>';
-  return h.replace(/<p><\/p>/g,'');
+  return h.replace(/<p><\/p>/g,'').replace(/<\u0000(\d+)>/g,(_,i)=>code[i]);
 }
 
 // ============================================================

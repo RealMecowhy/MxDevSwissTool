@@ -383,6 +383,52 @@ function translateOqlSql() {
 }
 
 // ── SQL Explain ────────────────────────────────────────────────────────────
+// What makes a pasted text a plan: a node with its cost or timing, a child node
+// arrow, or (COSTS OFF) a scan node at the start of a line.
+const QI_PLAN_NODE = /\((?:cost=[\d.]+\.\.|actual time=[\d.]+\.\.|actual rows=)\d|\(never executed\)|^[\s"|]*->\s+[A-Z]/;
+const QI_TABLE_SCAN = /^[\s"|]*(?:->\s*)?(?:Parallel )?((?:Seq|Index Only|Index|Bitmap Heap) Scan)\b.*?\son "*(?:[\w$]+"*\."*)?([\w$]+)"*(?: "*(?!using\b)([\w$]+))?/;
+
+// The JSON form of a plan (FORMAT JSON, or what Mendix logs) as the text form;
+// null when the input holds no JSON plan.
+function qiPlanJsonToText(input) {
+  const array = input.match(/\[\s*\{[\s\S]*\}\s*\]/);
+  let root;
+  try { root = JSON.parse(array ? array[0] : input); } catch (e) { return null; }
+  if (Array.isArray(root)) root = root[0];
+  if (!root || !root.Plan) return null;
+  const out = [];
+  const walk = (node, depth) => {
+    const pad = '  '.repeat(depth * 3);
+    let head = node['Node Type'];
+    if (node['Index Name']) head += (node['Relation Name'] ? ' using ' : ' on ') + node['Index Name'];
+    if (node['Relation Name']) head += ' on ' + node['Relation Name'];
+    if (node.Alias && node.Alias !== node['Relation Name']) head += ' ' + node.Alias;
+    if (node['Total Cost'] !== undefined) head += `  (cost=${node['Startup Cost']}..${node['Total Cost']} rows=${node['Plan Rows']} width=${node['Plan Width']})`;
+    if (node['Actual Total Time'] !== undefined) head += ` (actual time=${node['Actual Startup Time']}..${node['Actual Total Time']} rows=${node['Actual Rows']} loops=${node['Actual Loops']})`;
+    out.push(pad + (depth ? '->  ' : '') + head);
+    ['Sort Key', 'Index Cond', 'Recheck Cond', 'Hash Cond', 'Merge Cond', 'Join Filter', 'Filter', 'Rows Removed by Filter'].forEach(k => {
+      if (node[k] !== undefined) out.push(pad + '      ' + k + ': ' + [].concat(node[k]).join(', '));
+    });
+    (node.Plans || []).forEach(child => walk(child, depth + 1));
+  };
+  walk(root.Plan, 0);
+  ['Planning Time', 'Execution Time'].forEach(k => { if (root[k] !== undefined) out.push(k + ': ' + root[k] + ' ms'); });
+  return out.join('\n');
+}
+
+// The column a Filter tests: the first one of the scanned table, never a literal,
+// a cast, a function or the alias in front of the column.
+function qiFilterColumn(filter, names) {
+  const bare = filter.replace(/'(?:[^']|'')*'/g, "''").replace(/::"?\w+"?(?:\([\d,]+\))?(?: varying| precision)?(?:\([\d,]+\))?(?: with(?:out)? time zone)?/g, '');
+  const cols = [];
+  for (const m of bare.matchAll(/(?:"*([A-Za-z_][\w$]*)"*\.)?"*([A-Za-z_][\w$]*)"*(\s*\()?/g)) {
+    if (m[3] || /^(?:NOT|AND|OR|ANY|ALL|IS|NULL|TRUE|FALSE|DISTINCT|FROM|CASE|WHEN|THEN|ELSE|END|ARRAY|ROW|hashed|SubPlan|InitPlan)$/i.test(m[2])) continue;
+    cols.push({ owner: m[1], name: m[2] });
+  }
+  const own = cols.find(c => names.includes(c.owner)) || cols[0];
+  return own ? own.name : null;
+}
+
 // visualizeSqlExplain already covered Seq Scan / Index Scan / Hash Join /
 // Nested Loop / Sort / cost / actual time, plus Filter-> index and
 // Sort Key -> index suggestions. Fala 7.3 adds three detectors the audit
@@ -401,13 +447,19 @@ function visualizeSqlExplain() {
     return;
   }
 
-  let lines = input.split('\n');
+  const lines = (qiPlanJsonToText(input) || input).split('\n');
+  if (!lines.some(line => QI_PLAN_NODE.test(line) || QI_TABLE_SCAN.test(line))) {
+    res.innerHTML = '<div class="notice notice-warning"><strong>This is not a PostgreSQL execution plan.</strong> Run <code>EXPLAIN ANALYZE</code> followed by your query in a database client, then paste its result (text or JSON) here.</div>';
+    res.style.display = 'block';
+    return;
+  }
   let html = '<div style="font-family:var(--font-mono);font-size:0.85rem;line-height:1.5;white-space:pre-wrap;margin-top:var(--sp-3);padding-top:var(--sp-3);border-top:1px solid var(--border)">';
 
   // Data for analysis
   let foundTerms = new Set();
   let suggestions = [];
   let hasSeqScan = false;
+  let currentScan = null;
   let currentScanTable = null;
   let currentActualRows = null;
   let lastLineHadLimit = false;
@@ -422,10 +474,15 @@ function visualizeSqlExplain() {
     // Detect Table for context. `$` belongs in the character class: Mendix names
     // every table `module$entity`, so without it this captured `mdm_matrix` out
     // of `mdm_matrix$matrixdata` — a name no lookup can resolve and no developer
-    // can search for. PostgreSQL also lower-cases and quotes nothing here, so the
-    // capture is the physical table name as the catalog holds it.
-    let scanMatch = line.match(/Seq Scan on "?([a-zA-Z0-9_$]+)"?/i) || line.match(/Index Scan.*on "?([a-zA-Z0-9_$]+)"?/i);
-    if (scanMatch) currentScanTable = scanMatch[1];
+    // can search for. A schema in front of the table (VERBOSE) is left out.
+    // Every node replaces the context: the lines under a join, an aggregate or a
+    // Bitmap Index Scan (which names an index) belong to no table of their own.
+    const scanMatch = line.match(QI_TABLE_SCAN);
+    if (scanMatch || QI_PLAN_NODE.test(line)) {
+      currentScan = scanMatch;
+      currentScanTable = scanMatch ? scanMatch[2] : null;
+      currentActualRows = null;
+    }
 
     // Actual row count this node returned (needed for the Rows Removed % below).
     const actualMatch = line.match(/actual time=[0-9.]+\.\.[0-9.]+\s+rows=(\d+)/i);
@@ -435,12 +492,12 @@ function visualizeSqlExplain() {
     if (l.includes('Seq Scan')) {
       foundTerms.add('Seq Scan');
       hasSeqScan = true;
-      if (scanMatch) seqScanTables.add(scanMatch[1]);
+      if (scanMatch) seqScanTables.add(currentScanTable);
       l = l.replace(/Seq Scan/g, '<span style="background:var(--danger-subtle);color:var(--danger);padding:0 4px;border-radius:2px;font-weight:bold" title="Sequential scan of the entire dataset. Usually a reason for concern with large tables.">Seq Scan</span>');
     }
+    if (scanMatch && scanMatch[1] !== 'Seq Scan') indexedTables.add(currentScanTable);
     if (l.includes('Index Scan') || l.includes('Index Only Scan')) {
       foundTerms.add('Index Scan');
-      if (scanMatch) indexedTables.add(scanMatch[1]);
       l = l.replace(/Index( Only)? Scan/g, '<span style="color:var(--success);font-weight:bold" title="Optimal search using an index.">$&</span>');
     }
     if (l.includes('Hash Join')) {
@@ -479,10 +536,10 @@ function visualizeSqlExplain() {
 
     // Filter and Sort suggestions
     if (line.includes('Filter:')) {
-      let filterMatch = line.match(/Filter:\s*\((.*?)\)/);
+      const filterMatch = line.match(/^[\s"|]*Filter:\s*(.*)/);
       if (filterMatch && currentScanTable) {
-        let cols = filterMatch[1].match(/([a-zA-Z0-9_]+)/g);
-        if (cols && cols.length > 0) {
+        const col = qiFilterColumn(filterMatch[1], [currentScanTable, currentScan[3]]);
+        if (col) {
           // "Find the entity corresponding to table eshop$orderline" is work the
           // tool can do for the reader. Two independent sources answer it: a
           // domain model loaded from a live database, or the deployment model,
@@ -495,7 +552,7 @@ function visualizeSqlExplain() {
             ? `open entity <strong>${entity}</strong> (table <code>${currentScanTable}</code>)`
             : `find the entity corresponding to table <code>${currentScanTable}</code>`;
           const screens = window.mxOpsAttributionHtml ? window.mxOpsAttributionHtml(currentScanTable) : '';
-          suggestions.push(`Observed filtering on column <code>${cols[0]}</code> associated with table <strong>${currentScanTable}</strong> during a <em>Seq Scan</em>. <br><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:6px"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg><strong style="color:var(--primary)">Open Domain Model in Mendix Studio Pro</strong>, ${target}, and add an Index for attribute <code>${cols[0]}</code>.${screens}`);
+          suggestions.push(`Observed filtering on column <code>${col}</code> associated with table <strong>${currentScanTable}</strong> during a <em>${currentScan[1]}</em>. <br><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:6px"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg><strong style="color:var(--primary)">Open Domain Model in Mendix Studio Pro</strong>, ${target}, and add an Index for attribute <code>${col}</code>.${screens}`);
         }
       }
     }
@@ -506,7 +563,7 @@ function visualizeSqlExplain() {
         // Check for DESC/ASC in the line or assume ascending
         let direction = key.toUpperCase().includes('DESC') ? 'Descending (Z to A)' : 'Ascending (A to Z)';
         let cleanKey = key.replace(/ DESC| ASC/ig, '').replace(/,/g, '');
-        suggestions.push(`The query sorts data by <code>${key}</code>, which requires a memory/disk <em>Sort</em> node. To optimize this: <br><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:6px"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg><strong style="color:var(--primary)">Open Domain Model in Mendix Studio Pro</strong>, find the corresponding entity, and add an Index on attribute <code>${cleanKey}</code>. Set the index sorting direction to: <strong>${direction}</strong>.`);
+        suggestions.push(`The query sorts data by <code>${escHtml(key)}</code>, which requires a memory/disk <em>Sort</em> node. To optimize this: <br><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:6px"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg><strong style="color:var(--primary)">Open Domain Model in Mendix Studio Pro</strong>, find the corresponding entity, and add an Index on attribute <code>${escHtml(cleanKey)}</code>. Set the index sorting direction to: <strong>${direction}</strong>.`);
       }
     }
 

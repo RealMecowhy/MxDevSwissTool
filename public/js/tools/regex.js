@@ -127,7 +127,7 @@ function regexRender(res, test) {
 
   let lastIdx = 0;
   let hl = '';
-  let matchesCount = 0;
+  const matchesCount = res.matches.length;
   res.matches.forEach(m => {
     if (m.text.length === 0) return;
     hl += escHtml(test.substring(lastIdx, m.index));
@@ -135,7 +135,6 @@ function regexRender(res, test) {
     // fill made the light text of the dark theme unreadable.
     hl += '<mark style="background:rgba(248,197,85,.3);color:transparent;border-radius:2px;box-shadow:0 0 0 1px rgba(248,197,85,.85)">' + escHtml(m.text) + '</mark>';
     lastIdx = m.index + m.text.length;
-    matchesCount++;
   });
   hl += escHtml(test.substring(lastIdx));
   hEl.innerHTML = hl + '<br/>';
@@ -149,7 +148,7 @@ function regexRender(res, test) {
     res.matches.forEach((m, i) => {
       mHtml += `<div style="margin-bottom:var(--sp-2);padding-bottom:var(--sp-2);border-bottom:1px solid var(--border)">`;
       mHtml += `<div style="color:var(--accent);font-weight:600;margin-bottom:4px">Match ${i+1} <span style="color:var(--text-muted);font-weight:normal;font-size:0.7rem">(Index: ${m.index})</span></div>`;
-      mHtml += `<div style="padding-left:var(--sp-2);border-left:2px solid var(--accent)">${escHtml(m.text)}</div>`;
+      mHtml += `<div style="padding-left:var(--sp-2);border-left:2px solid var(--accent)">${escHtml(m.text) || '<span style="color:var(--text-muted)">(empty match)</span>'}</div>`;
       if (m.groups.length) {
         mHtml += `<div style="margin-top:4px;font-size:0.75rem;color:var(--text-secondary)">Groups:</div>`;
         m.groups.forEach((g, gi) => {

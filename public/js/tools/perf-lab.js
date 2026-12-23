@@ -221,11 +221,12 @@ function plRenderCharts(vm) {
 // =========================================================================
 
 // Browser engine: every sample is in memory, so the percentiles are exact and
-// the histogram is built from the raw measurements.
+// the histogram is built from the raw measurements. Nearest rank, the same
+// method as histPercentile in server/perf-session.js.
 function plVmFromResults() {
   const times = plResults.filter(r => typeof r.time === 'number').map(r => r.time);
   const sorted = times.slice().sort((a, b) => a - b);
-  const pct = (p) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(p / 100 * (sorted.length - 1)))] : 0;
+  const pct = (p) => sorted.length ? sorted[Math.ceil(sorted.length * p / 100) - 1] : 0;
 
   const statusCounts = {};
   plResults.forEach(r => {
@@ -245,7 +246,7 @@ function plVmFromResults() {
   const maxSec = Math.max(-1, ...Object.keys(buckets).map(Number));
   for (let i = 0; i <= maxSec; i++) bucketList.push(buckets[i] || { sec: i, n: 0, errs: 0, threads: plTargetConcurrency() });
 
-  const elapsedMs = plResults.length ? Math.max(...plResults.map(r => r.end)) : 0;
+  const elapsedMs = plResults.reduce((max, r) => Math.max(max, r.end), 0);
 
   return {
     sent: plResults.length,
@@ -262,7 +263,7 @@ function plVmFromResults() {
     exact: true,
     statusCounts,
     buckets: bucketList,
-    samples: plResults.map(r => ({ t: r.start - plTestStartTime, ms: r.time })),
+    samples: plResults.map(r => ({ t: r.start, ms: r.time })),
     hist: times.map(t => [t, t + 1, 1])
   };
 }
@@ -939,13 +940,24 @@ function plStartBrowserRun(cfg) {
       })
       .finally(() => {
         plActiveCount--;
-        plRender(plVmFromResults(), false);
+        plScheduleLiveRender();
         if (sent < count && !plStopFlag) worker();
         else if (plActiveCount === 0) plFinish();
       });
   };
 
   for (let i = 0; i < cfg.concurrency; i++) worker();
+}
+
+// The view model is built from every sample, so it is built once a second and
+// not once per response.
+let plLiveTimer = null;
+function plScheduleLiveRender() {
+  if (plLiveTimer) return;
+  plLiveTimer = setTimeout(function () {
+    plLiveTimer = null;
+    plRender(plVmFromResults(), false);
+  }, Math.max(0, 1000 - (performance.now() - plLastChartUpdate)));
 }
 
 // ── Server engine: a session in the Bridge, polled once a second ──
@@ -1064,6 +1076,7 @@ function plStop() {
 function plFinish() {
   const wasServerRun = plSession !== null;
   if (plPollTimer) { clearTimeout(plPollTimer); plPollTimer = null; }
+  if (plLiveTimer) { clearTimeout(plLiveTimer); plLiveTimer = null; }
   plSession = null;
   plRunning = false;
   plEl('pl-btn-start').style.display = 'inline-block';
@@ -1227,7 +1240,7 @@ function plOasLoad(text, specUrl) {
     return plOasStatus(escHtml(parsed.error), 'error');
   }
   plOasStatus((parsed.title ? escHtml(parsed.title) + ' — ' : '') + parsed.operations.length
-    + ' operation' + (parsed.operations.length === 1 ? '' : 's') + ' (OpenAPI ' + (parsed.version === '3' ? '3' : '2.0') + '). Pick one to fill the form.', 'ok');
+    + ' operation' + (parsed.operations.length === 1 ? '' : 's') + ' (OpenAPI ' + (parsed.version === '3' ? '3' : '2.0') + '). Pick one to fill the form.' + escHtml(parsed.missing.length ? ' ' + window.ploMissingNote(parsed.missing) : ''), 'ok');
   plOasRenderOps('');
 }
 

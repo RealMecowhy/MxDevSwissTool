@@ -165,7 +165,14 @@ function xlsIsDateFormat(code) {
   return /[ymdhs]/i.test(c);
 }
 
-// xl/styles.xml → for each cellXfs entry, "is this a date format?".
+// [h]:mm, [mm]:ss and [ss] count the time passed, past 24 hours too. Built-in
+// format 46 is [h]:mm:ss.
+function xlsIsDurationFormat(code) {
+  return /\[(h+|m+|s+)\]/i.test(String(code || '').replace(/\\./g, '').replace(/"[^"]*"/g, ''));
+}
+
+// xl/styles.xml → for each cellXfs entry, "is this a date format?": false, true
+// or 'duration'.
 // The <xf> elements inside <cellStyleXfs> look identical but are NOT what a
 // cell's s="N" points at — reading the wrong block shifts every style index
 // and silently turns random numeric columns into 1900-era dates.
@@ -187,7 +194,8 @@ function xlsParseStyles(xml) {
     while ((x = xfRe.exec(block[1])) !== null) {
       const id = xlsAttr(x[1], 'numFmtId');
       const num = id === null ? 0 : parseInt(id, 10);
-      dateXf.push(XLS_BUILTIN_DATE_FMT.has(num) || xlsIsDateFormat(formats[String(num)]));
+      if (num === 46 || xlsIsDurationFormat(formats[String(num)])) dateXf.push('duration');
+      else dateXf.push(XLS_BUILTIN_DATE_FMT.has(num) || xlsIsDateFormat(formats[String(num)]));
     }
   }
   return { dateXf: dateXf, formats: formats };
@@ -219,14 +227,22 @@ function xlsSerialToIso(serial, date1904) {
   return date + 'T' + time;
 }
 
-// Inverse of xlsSerialToIso: an ISO date/time string → Excel serial number.
+// A duration in days → "27:30:00" (hours, minutes, seconds). It has no date, so
+// the 1900 or 1904 system does not matter.
+function xlsSerialToDuration(serial) {
+  const total = Math.round(Math.abs(serial) * 86400);
+  const p = function (n) { return String(n).padStart(2, '0'); };
+  return (serial < 0 && total ? '-' : '') + p(Math.floor(total / 3600)) + ':' + p(Math.floor(total / 60) % 60) + ':' + p(total % 60);
+}
+
+// Inverse of xlsSerialToIso and xlsSerialToDuration: an ISO date/time string → Excel serial number.
 // Exact mathematical inverse for any real-world date (post-1900); the 1900
 // leap-year bug only bends the mapping for serials <= 60 (Jan/Feb 1900), which
 // no genuine Mendix export data will ever land on.
 function xlsIsoToSerial(iso, date1904) {
   if (!iso) return null;
-  const timeOnly = /^(\d{2}):(\d{2}):(\d{2})$/.exec(iso);
-  if (timeOnly) return (Number(timeOnly[1]) * 3600 + Number(timeOnly[2]) * 60 + Number(timeOnly[3])) / 86400;
+  const timeOnly = /^(-?)(\d{2,}):(\d{2}):(\d{2})$/.exec(iso);
+  if (timeOnly) return (timeOnly[1] ? -1 : 1) * (Number(timeOnly[2]) * 3600 + Number(timeOnly[3]) * 60 + Number(timeOnly[4])) / 86400;
   const isoFull = iso.indexOf('T') === -1 ? iso + 'T00:00:00Z' : (iso.charAt(iso.length - 1) === 'Z' ? iso : iso + 'Z');
   const d = new Date(isoFull);
   if (isNaN(d.getTime())) return null;
@@ -247,7 +263,7 @@ function xlsCoerceCell(v, targetType, date1904) {
   if (targetType === 'number') {
     if (typeof v === 'number') return v;
     if (typeof v === 'string') {
-      if (/^\d{4}-\d{2}-\d{2}/.test(v) || /^\d{2}:\d{2}:\d{2}$/.test(v)) {
+      if (/^\d{4}-\d{2}-\d{2}/.test(v) || /^-?\d{2,}:\d{2}:\d{2}$/.test(v)) {
         const serial = xlsIsoToSerial(v, date1904);
         if (serial !== null) return serial;
       }
@@ -378,7 +394,7 @@ function xlsCellValue(attrs, inner, shared, dateXf, date1904, asSerial) {
     const sAttr = xlsAttr(attrs, 's');
     const styleIdx = sAttr === null ? -1 : parseInt(sAttr, 10);
     if (styleIdx >= 0 && dateXf[styleIdx]) {
-      const iso = xlsSerialToIso(num, date1904);
+      const iso = dateXf[styleIdx] === 'duration' ? xlsSerialToDuration(num) : xlsSerialToIso(num, date1904);
       if (iso !== null) return iso;
     }
   }
@@ -632,6 +648,7 @@ XLS_GLOBAL.xlsParseSharedStrings = xlsParseSharedStrings;
 XLS_GLOBAL.xlsParseStyles = xlsParseStyles;
 XLS_GLOBAL.xlsIsDateFormat = xlsIsDateFormat;
 XLS_GLOBAL.xlsSerialToIso = xlsSerialToIso;
+XLS_GLOBAL.xlsSerialToDuration = xlsSerialToDuration;
 XLS_GLOBAL.xlsIsoToSerial = xlsIsoToSerial;
 XLS_GLOBAL.xlsCoerceCell = xlsCoerceCell;
 XLS_GLOBAL.xlsOverriddenSheetRows = xlsOverriddenSheetRows;

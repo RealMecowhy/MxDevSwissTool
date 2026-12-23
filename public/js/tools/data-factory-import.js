@@ -159,7 +159,12 @@ function dfReadIdent(s) {
 }
 
 // Anything in this list starts a table-level constraint, not a column.
-const DFI_CONSTRAINT_HEAD = /^(constraint|primary\s+key|foreign\s+key|unique|check|exclude|like|index|key|period)\b/i;
+const DFI_CONSTRAINT_HEAD = /^(constraint|primary\s+key|foreign\s+key|unique|check|exclude|like|period\s+for)\b/i;
+
+// `key` and `index` are also ordinary column names. They start an index only when
+// a list of columns follows: KEY (a), INDEX ix (a), KEY ix USING BTREE (a). A size
+// in the parentheses — key varchar(50), key varchar(max) — belongs to a column.
+const DFI_INDEX_HEAD = /^(key|index)\s*(\s("[^"]*"|`[^`]*`|\[[^\]]*\]|[\w$#]+)\s*((using\s+\w+|unique|clustered|nonclustered|columnstore)\s*)*)?\(\s*(?!\d|'|max\s*\))/i;
 
 // Type words that are part of the type name rather than the start of a column
 // constraint. `character varying`, `double precision`, `timestamp with time
@@ -243,7 +248,7 @@ function dfParseDdl(sql) {
     const columns = [];
     const pkCols = [];
     dfSplitTopLevel(body).forEach(function (part) {
-      if (DFI_CONSTRAINT_HEAD.test(part)) {
+      if (DFI_CONSTRAINT_HEAD.test(part) || DFI_INDEX_HEAD.test(part)) {
         // Only PRIMARY KEY (a, b) tells us something we use.
         const pk = /primary\s+key\s*\(([^)]*)\)/i.exec(part);
         if (pk) {
@@ -563,6 +568,19 @@ function dfCollect(inferred, emptyNote) {
   return { schema: schema, skipped: skipped, notes: notes, mapping: mapping };
 }
 
+// The size contract of one DDL column, in the shape the live path builds from
+// information_schema, so both make the generated values fit the same way.
+function dfColumnMeta(col) {
+  const family = DFI_SQL_TYPES[col.sqlType] || 'text';
+  return {
+    column: col.name, dataType: col.sqlType, family: family,
+    maxLength: family === 'text' && col.length ? col.length : null,
+    numericPrecision: family === 'exact' && col.precision ? col.precision : null,
+    numericScale: family === 'exact' && col.precision ? col.scale : null,
+    isNullable: col.notNull || col.isPrimary ? 'NO' : 'YES'
+  };
+}
+
 function dfSchemaFromTable(table) {
   table = table || {};
   const cols = table.columns || [];
@@ -590,5 +608,6 @@ DFI_GLOBAL.dfInferColumn = dfInferColumn;
 // pasted message's field names, where there is no column and no SQL type.
 DFI_GLOBAL.dfPickGenerator = dfPickGenerator;
 DFI_GLOBAL.dfInferAttribute = dfInferAttribute;
+DFI_GLOBAL.dfColumnMeta = dfColumnMeta;
 DFI_GLOBAL.dfSchemaFromTable = dfSchemaFromTable;
 DFI_GLOBAL.dfSchemaFromEntity = dfSchemaFromEntity;

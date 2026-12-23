@@ -19,11 +19,11 @@
 //      with SKEWED weights — uniform sampling gives every customer ~the same
 //      count, which is exactly not what real data looks like.
 //
-//   2. THE ID SPACE. Mendix ids are one global bigint space allocated by the
-//      runtime. We assign ids from MAX(id)+1 upward on a single shared counter.
-//      This is safe ONLY on a dev/reset database with the app STOPPED while the
-//      script runs — stated loudly in the script header. Reusing ids the runtime
-//      will later hand out would collide; a reset database never does.
+//   2. THE ID SPACE. A Mendix id is 64 bits: the upper 16 are the entity's
+//      short_id, the rest comes from that entity's own sequence. seedIdPlan
+//      below continues that sequence per entity and says how far to move it, so
+//      the runtime does not hand out the same ids again. The app must be STOPPED
+//      while the script runs, because a runtime keeps reserved ids in memory.
 //
 //   3. THE COLUMN CONTRACT. Mendix metadata knows names/types/length but not
 //      nullability, defaults, or the physical FK/system columns. So the exact
@@ -202,6 +202,32 @@ function lowerBound(cum, x) {
   return lo;
 }
 
+// Where the ids of one entity start, from the `ids` entry of /livedb/seed-schema.
+//
+// Checked on 8 application databases, Mendix 10.0 to 11.12 (about 12 000 ids):
+//   id = short_id * 2^48 + sequence * 128 + (0…127, no visible rule)
+// with sequence always below `object_sequence`, the next free number. Rows older
+// than that layout have sequence numbers without the * 128, which are lower still.
+// How older runtimes read object_sequence is not verified: the ids then start above
+// both readings, but nextSequence stays null and the script leaves the counter alone.
+//
+// Without a short_id (no live database) the ids simply follow the highest one in
+// use, and entityNumber is null so the caller can say so.
+// Returns { first, step, entityNumber, nextSequence } — BigInt or null.
+function seedIdPlan(info, count, mendixVersion) {
+  info = info || {};
+  const maxId = info.maxId ? BigInt(info.maxId) : 0n;
+  if (!info.shortId) return { first: maxId + 1n, step: 1n, entityNumber: null, nextSequence: null };
+  const base = BigInt(info.shortId) << 48n;
+  let sequence = BigInt(info.objectSequence || 1);
+  const used = maxId > base ? ((maxId - base) >> 7n) + 1n : 1n;
+  if (used > sequence) sequence = used;
+  return {
+    first: base + (sequence << 7n), step: 128n, entityNumber: BigInt(info.shortId),
+    nextSequence: parseInt(mendixVersion, 10) >= 10 ? sequence + BigInt(count) : null
+  };
+}
+
 // Map an information_schema column (data_type / udt_name) to the family that
 // decides how a value is written as a literal. Kept local so the pure layer has
 // no cross-file dependency under require().
@@ -254,7 +280,9 @@ function seedSqlLiteral(value, colMeta) {
     case 'exact': {
       const num = Number(value);
       if (!isFinite(num)) return 'NULL';
-      const scale = colMeta.numericScale != null ? Math.max(0, colMeta.numericScale | 0) : 0;
+      // No declared scale: the column keeps the value as it is.
+      if (colMeta.numericScale == null) return String(num);
+      const scale = Math.max(0, colMeta.numericScale | 0);
       // numeric(precision, scale) holds at most (precision - scale) integer
       // digits; clamp so a value the generator produced above the column's range
       // can't overflow it. Only when precision is actually known — unbounded
@@ -320,6 +348,7 @@ function seedDistributionStats(oneIds, assignment) {
 DFS_GLOBAL.seedRng = seedRng;
 DFS_GLOBAL.seedTopoOrder = seedTopoOrder;
 DFS_GLOBAL.seedDistribute = seedDistribute;
+DFS_GLOBAL.seedIdPlan = seedIdPlan;
 DFS_GLOBAL.seedColumnFamily = seedColumnFamily;
 DFS_GLOBAL.seedSqlLiteral = seedSqlLiteral;
 DFS_GLOBAL.seedInsertStatement = seedInsertStatement;

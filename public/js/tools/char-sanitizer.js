@@ -1,37 +1,55 @@
 // CHARACTER SANITIZER & MOJIBAKE FIXER LOGIC
 // ============================================================
 
-// Polish Mojibake Map
-const CS_MOJIBAKE_MAP = {
-  'Ä…': { rep: 'ą', desc: 'ą (UTF-8 as CP1250)' },
-  'Ä„': { rep: 'Ą', desc: 'Ą (UTF-8 as CP1250)' },
-  'Ä‡': { rep: 'ć', desc: 'ć (UTF-8 as CP1250)' },
-  'Ä†': { rep: 'Ć', desc: 'Ć (UTF-8 as CP1250)' },
-  'Ä™': { rep: 'ę', desc: 'ę (UTF-8 as CP1250)' },
-  'Ä˜': { rep: 'Ę', desc: 'Ę (UTF-8 as CP1250)' },
-  'Ä\u0098': { rep: 'Ę', desc: 'Ę (UTF-8 as CP1250)' },
-  'Å‚': { rep: 'ł', desc: 'ł (UTF-8 as CP1250)' },
-  'Å ': { rep: 'Ł', desc: 'Ł (UTF-8 as CP1250)' },
-  'Å\u0081': { rep: 'Ł', desc: 'Ł (UTF-8 as CP1250)' },
-  'Å„': { rep: 'ń', desc: 'ń (UTF-8 as CP1250)' },
-  'Åƒ': { rep: 'Ń', desc: 'Ń (UTF-8 as CP1250)' },
-  'Ã³': { rep: 'ó', desc: 'ó (UTF-8 as CP1250)' },
-  'Ã“': { rep: 'Ó', desc: 'Ó (UTF-8 as CP1250)' },
-  'Å›': { rep: 'ś', desc: 'ś (UTF-8 as CP1250)' },
-  'Å\u009A': { rep: 'Ś', desc: 'Ś (UTF-8 as CP1250)' },
-  'Åº': { rep: 'ź', desc: 'ź (UTF-8 as CP1250)' },
-  'Å¹': { rep: 'Ź', desc: 'Ź (UTF-8 as CP1250)' },
-  'Å¼': { rep: 'ż', desc: 'ż (UTF-8 as CP1250)' },
-  'Å»': { rep: 'Ż', desc: 'Ż (UTF-8 as CP1250)' },
-  'â€ž': { rep: '„', desc: 'Opening Quote „ (UTF-8 as CP1250)' },
-  'â€ ': { rep: '”', desc: 'Closing Quote ” (UTF-8 as CP1250)' },
-  'â€\u009d': { rep: '”', desc: 'Closing Quote ” (UTF-8 as CP1250)' },
-  'â€“': { rep: '–', desc: 'En Dash – (UTF-8 as CP1250)' },
-  'â€”': { rep: '—', desc: 'Em Dash — (UTF-8 as CP1250)' },
-  'â€¦': { rep: '…', desc: 'Ellipsis … (UTF-8 as CP1250)' },
-  'â€™': { rep: '’', desc: 'Apostrophe ’ (UTF-8 as CP1250)' },
-  'Â ': { rep: ' ', desc: 'NBSP Space (UTF-8 as CP1250)' }
-};
+// Polish letters and punctuation in UTF-8, read with a single-byte codepage. The
+// sequences come from the codepage tables of the browser. A byte the codepage does
+// not define arrives as a C1 control character, like every 80-9F byte in ISO-8859-1.
+const CS_MOJIBAKE_MAP = {};
+[['CP1250', 'windows-1250'], ['CP1252', 'windows-1252'], ['ISO-8859-1', null]].forEach(([codepage, decoder]) => {
+  const names = {
+    '„': 'Opening Quote „', '”': 'Closing Quote ”', '–': 'En Dash –', '—': 'Em Dash —',
+    '…': 'Ellipsis …', '’': 'Apostrophe ’', '\u00A0': 'NBSP Space'
+  };
+  Array.from('ąćęłńóśźżĄĆĘŁŃÓŚŹŻ').concat(Object.keys(names)).forEach(c => {
+    const bytes = new TextEncoder().encode(c);
+    const key = decoder ? new TextDecoder(decoder).decode(bytes) : String.fromCharCode(...bytes);
+    if (!CS_MOJIBAKE_MAP[key]) {
+      CS_MOJIBAKE_MAP[key] = { rep: c === '\u00A0' ? ' ' : c, desc: `${names[c] || c} (UTF-8 as ${codepage})` };
+    }
+  });
+});
+CS_MOJIBAKE_MAP['â€ '] = { rep: '”', desc: 'Closing Quote ” (UTF-8 as CP1252, last byte lost)' };
+
+// Where the text holds a sequence of the map: { index: sequence }. Some correct text
+// looks the same and is left alone, because its second character is punctuation:
+//   HYVÄ…  a word in capitals never ends in a lower-case Polish letter, nor in Ó
+//   «SMÅ»  the » closes a quotation that is open on this line
+function csFindMojibake(text) {
+  const found = {};
+  let before = ''; // the last two characters, repaired
+  let quote = false;
+  let i = 0;
+  while (i < text.length) {
+    const char = text[i];
+    const key = 'ÄÅÃĂĹâÂ'.includes(char) && [text.slice(i, i + 3), text.slice(i, i + 2)].find(k => CS_MOJIBAKE_MAP[k]);
+    if (key) {
+      const rep = CS_MOJIBAKE_MAP[key].rep;
+      const wordEnd = key.charCodeAt(1) > 0x9F && !/\p{L}/u.test(text[i + key.length] || '');
+      const inCapitals = (rep !== rep.toUpperCase() || rep === 'Ó') && /\p{Lu}{2}$/u.test(before);
+      if (!(wordEnd && (inCapitals || (quote && '»›'.includes(key[1]))))) {
+        found[i] = key;
+        before = (before + rep).slice(-2);
+        i += key.length;
+        continue;
+      }
+    }
+    if (char === '\n') quote = false;
+    else if ('«»‹›'.includes(char) && text[i - 1] !== 'Â') quote = !quote;
+    before = (before + char).slice(-2);
+    i++;
+  }
+  return found;
+}
 
 // C0 Control Names
 const CS_CTRL_NAMES = {
@@ -274,7 +292,7 @@ function sanitizeLoadSample() {
     <status>Active\u200B</status> <!-- Contains invisible ZWSP (Zero Width Space) at the end -->
     <address>Main Street\u00A0100/12</address> <!-- Non-breaking space (NBSP) between street and number -->
     <name>John Doe</name>
-    <description>User data ą and ł was encoded incorrectly: ó and ż.</description> <!-- Polish mojibake -->
+    <description>User data \u00C4\u2026 and \u0139\u201A was encoded incorrectly: \u0102\u0142 and \u0139\u013D.</description> <!-- Polish mojibake -->
     <notes>Warning! Bell character\u0007 and end of file character\u001A are not allowed in XML 1.0.</notes> <!-- Control characters C0 -->
     <reference>LS&#14;102192\uDBC0\uDC00</reference> <!-- Escaped control char reference + Private Use Area char U+100000: invisible at byte level, rejected by XML parsers -->
   </record>
@@ -317,6 +335,8 @@ function sanitizeAnalyze() {
   let isCapped = raw.length > maxPreviewLength;
   let renderLength = isCapped ? maxPreviewLength : raw.length;
 
+  const mojibake = optMojibake ? csFindMojibake(raw) : {};
+
   // We iterate using codepoints / index to handle Mojibake, control characters, and surrogates
   let i = 0;
   while (i < raw.length) {
@@ -327,34 +347,15 @@ function sanitizeAnalyze() {
     let matchedIssue = null; // { category, name, label, matchLength, visualRepl }
 
     // 1. Check for Mojibake (multi-char sequence check first)
-    if (optMojibake) {
-      // Check 3-char sequences first
-      if (i + 2 < raw.length) {
-        const threeChar = raw.slice(i, i + 3);
-        if (CS_MOJIBAKE_MAP[threeChar]) {
-          matchedIssue = {
-            category: 'mojibake',
-            name: CS_MOJIBAKE_MAP[threeChar].desc,
-            label: `MOJI:${CS_MOJIBAKE_MAP[threeChar].rep}`,
-            matchLength: 3,
-            visualRepl: threeChar
-          };
-        }
-      }
-      
-      // Check 2-char sequences
-      if (!matchedIssue && i + 1 < raw.length) {
-        const twoChar = raw.slice(i, i + 2);
-        if (CS_MOJIBAKE_MAP[twoChar]) {
-          matchedIssue = {
-            category: 'mojibake',
-            name: CS_MOJIBAKE_MAP[twoChar].desc,
-            label: `MOJI:${CS_MOJIBAKE_MAP[twoChar].rep}`,
-            matchLength: 2,
-            visualRepl: twoChar
-          };
-        }
-      }
+    if (mojibake[i]) {
+      const seq = mojibake[i];
+      matchedIssue = {
+        category: 'mojibake',
+        name: CS_MOJIBAKE_MAP[seq].desc,
+        label: `MOJI:${CS_MOJIBAKE_MAP[seq].rep}`,
+        matchLength: seq.length,
+        visualRepl: seq
+      };
     }
 
     // 1.5 Escaped numeric character references to invalid XML 1.0 characters (&#14; / &#x0E;)
@@ -619,18 +620,15 @@ function sanitizeOutput() {
   let text = csAnalysisResult.raw;
   const counts = { mojibake: 0, invisibleControl: 0, xml: 0, nbsp: 0 };
 
-  // 1. Repair Mojibake (replace multi-character patterns first to avoid single character collisions)
+  // 1. Repair Mojibake
   if (cleanMojibake) {
-    // Sort keys by length descending to replace longer sequences (like â€ž) before shorter ones
-    const sortedMojibakeKeys = Object.keys(CS_MOJIBAKE_MAP).sort((a, b) => b.length - a.length);
-    for (const key of sortedMojibakeKeys) {
-      if (text.includes(key)) {
-        counts.mojibake += text.split(key).length - 1;
-        const replacement = CS_MOJIBAKE_MAP[key].rep;
-        // Global replace
-        text = text.split(key).join(replacement);
-      }
-    }
+    let repaired = '', last = 0;
+    Object.entries(csFindMojibake(text)).forEach(([index, seq]) => {
+      repaired += text.slice(last, index) + CS_MOJIBAKE_MAP[seq].rep;
+      last = Number(index) + seq.length;
+      counts.mojibake++;
+    });
+    text = repaired + text.slice(last);
   }
 
   // 1.5 Strip escaped numeric references to invalid XML 1.0 characters (&#14; / &#x0E;)
@@ -773,6 +771,8 @@ window.sanitizeAnalyze = sanitizeAnalyze;
 window.renderStatsTable = renderStatsTable;
 window.sanitizeOutput = sanitizeOutput;
 window.csFormatCleanSummary = csFormatCleanSummary;
+window.csFindMojibake = csFindMojibake;
+window.CS_MOJIBAKE_MAP = CS_MOJIBAKE_MAP;
 window.CS_WHY_MATTERS = CS_WHY_MATTERS;
 window.sanitizeCopyOutput = sanitizeCopyOutput;
 window.sanitizeDownloadOutput = sanitizeDownloadOutput;

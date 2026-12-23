@@ -5,12 +5,14 @@ let tsLastDate = null;
 // Shared by tsConvert and tsDiff so both accept epoch ms/s the same way —
 // `new Date("1716220800000")` alone returns Invalid Date, it only parses
 // recognized date-string formats, not raw epoch numbers passed as text.
+// Up to 10 digits are seconds (they reach the year 2286), 11 to 13 digits are
+// milliseconds, a minus is a time before 1970. Four digits stay a year, and
+// eight digits that read as a date (20240520) are not guessed at.
 function tsParseDate(raw) {
   raw=(raw||'').trim();
   if (!raw) return null;
   let d;
-  if (/^\d{13}$/.test(raw)) d=new Date(parseInt(raw,10));
-  else if (/^\d{10}$/.test(raw)) d=new Date(parseInt(raw,10)*1000);
+  if (/^-?\d{1,13}$/.test(raw) && !/^(\d{4}|(19|20)\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01]))$/.test(raw)) d=new Date(Number(raw)*(raw.replace('-','').length>10 ? 1 : 1000));
   else d=new Date(raw);
   return isNaN(d.getTime()) ? null : d;
 }
@@ -55,7 +57,7 @@ function tsConvert() {
   const d=tsParseDate(raw);
   if (!d) { document.getElementById('ts-grid').innerHTML='<div class="notice notice-error"><span>Cannot parse: "'+window.escHtml(raw)+'"</span></div>'; tsLastDate=null; document.getElementById('ts-tz-result').innerHTML=''; return; }
   tsLastDate=d;
-  const tz=getTimezoneStr();
+  const tz=getTimezoneStr(d);
   const items=[
     {label:'Epoch (milliseconds)',value:d.getTime()},
     {label:'Epoch (seconds)',value:Math.floor(d.getTime()/1000)},
@@ -98,7 +100,8 @@ function tsDiff() {
   el.innerHTML=[{label:'Milliseconds',value:window.mtFmtInt(ms)},{label:'Seconds',value:window.mtFmtInt(s)},{label:'Minutes',value:window.mtFmtInt(m)},{label:'Hours',value:window.mtFmtInt(h)},{label:'Days',value:window.mtFmtInt(days)},{label:'Weeks',value:(days/7).toFixed(2)}].map(it=>'<div class="ts-card"><div class="ts-card-label">'+it.label+'</div><div class="ts-value">'+it.value+'</div></div>').join('');
 }
 function getWeekNumber(d) { const dt=new Date(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())); dt.setUTCDate(dt.getUTCDate()+4-(dt.getUTCDay()||7)); return Math.ceil((((dt-new Date(Date.UTC(dt.getUTCFullYear(),0,1)))/86400000)+1)/7); }
-function getTimezoneStr() { const o=-new Date().getTimezoneOffset(), s=o>=0?'+':'-', h=String(Math.floor(Math.abs(o)/60)).padStart(2,'0'), m=String(Math.abs(o)%60).padStart(2,'0'); return s+h+':'+m; }
+// The offset that applied on that date: a July date is in summer time in January too.
+function getTimezoneStr(d) { const o=-d.getTimezoneOffset(), s=o>=0?'+':'-', h=String(Math.floor(Math.abs(o)/60)).padStart(2,'0'), m=String(Math.abs(o)%60).padStart(2,'0'); return s+h+':'+m; }
 
 // ============================================================
 
@@ -131,3 +134,4 @@ export function init() {
 
 window.tsParseDate = tsParseDate;
 window.tsMendixTokenPreview = tsMendixTokenPreview;
+window.getTimezoneStr = getTimezoneStr;

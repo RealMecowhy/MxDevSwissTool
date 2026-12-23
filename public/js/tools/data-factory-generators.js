@@ -20,8 +20,10 @@
 //     change query plans, which is half the point of this tool).
 //   • unique — the column carries a UNIQUE index (Mendix "unique" validation).
 //     A duplicate would abort the whole SQL transaction, so uniqueness here is
-//     correctness, not polish. rowIndex is globally unique per run, so weaving it
-//     in guarantees no collision.
+//     correctness, not polish. With ctx.seen (the values the column already got)
+//     every value is new AND fits the column; when the column can hold no further
+//     value, dfgGenerate throws instead of repeating one. Without ctx.seen the
+//     rowIndex is woven into the value.
 //
 // Pure: attaches to window/self so scripts/parser-test.js exercises it in Node.
 // =========================================================================
@@ -358,7 +360,11 @@ function dfgDefaults(genName) {
 // The single entry point. Returns a raw value or null (empty).
 //   genName  a key of DFG_GENERATORS (falls back to 'String')
 //   params   caller overrides (merged over defaults)
-//   ctx      { rowIndex, emptyPercent, unique }
+//   ctx      { rowIndex, emptyPercent, unique, meta, seen, field }
+//            meta   the column contract ({ family, dataType, maxLength,
+//                   numericPrecision, numericScale }); values are made to fit it
+//            seen   a Set kept for one column during one run (with unique)
+//            field  the column name, for the error message
 //   rng      a function returning [0,1); pass a seeded one for reproducibility
 function dfgGenerate(genName, params, ctx, rng) {
   ctx = ctx || {};
@@ -367,9 +373,129 @@ function dfgGenerate(genName, params, ctx, rng) {
   // emptyPercent is a column-level hole, evaluated before generation.
   if (ctx.emptyPercent && rng() * 100 < ctx.emptyPercent) return null;
   const merged = Object.assign(dfgDefaults(genName), params || {});
-  let val = g.gen(merged, ctx, rng);
+  if (ctx.unique && ctx.seen) return dfgUnique(genName, g, merged, ctx, rng);
+  let val = dfgFit(g.gen(merged, ctx, rng), ctx.meta);
   if (ctx.unique) val = dfgMakeUnique(val, g.family, genName, ctx);
   return val;
+}
+
+// Whole-number limits per SQL type; an int column of any other type is an int4.
+const DFG_INT_LIMITS = {
+  tinyint: [0, 127], smallint: [-32768, 32767], int2: [-32768, 32767], smallserial: [1, 32767],
+  mediumint: [-8388608, 8388607]
+};
+
+// The numbers a column can hold as [min, max], or null when it has no known limit.
+function dfgNumLimits(meta) {
+  if (!meta) return null;
+  if (meta.family === 'int') {
+    return DFG_INT_LIMITS[String(meta.dataType || meta.udtName || '').toLowerCase()] || [-2147483648, 2147483647];
+  }
+  if (meta.family === 'bigint') return [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+  if (meta.family === 'exact' && meta.numericPrecision > 0) {
+    const scale = meta.numericScale || 0;
+    const max = Math.pow(10, meta.numericPrecision - scale) - Math.pow(10, -scale);
+    return [-max, max];
+  }
+  return null;
+}
+
+// Make a value fit its column: text length, number range and scale, and the part
+// of a timestamp that a date or a time column keeps.
+function dfgFit(val, meta) {
+  if (val === null || val === undefined || !meta) return val;
+  if (meta.family === 'text') {
+    const s = String(val);
+    return meta.maxLength > 0 && s.length > meta.maxLength ? s.slice(0, meta.maxLength) : val;
+  }
+  if (meta.family === 'int' || meta.family === 'bigint' || meta.family === 'exact') {
+    let n = Number(val);
+    if (val === '' || !isFinite(n)) return val;
+    if (meta.family !== 'exact') n = Math.round(n);
+    else if (meta.numericScale != null) n = Number(n.toFixed(Math.max(0, meta.numericScale)));
+    const lim = dfgNumLimits(meta);
+    return lim ? Math.max(lim[0], Math.min(lim[1], n)) : n;
+  }
+  if (meta.family === 'date' && /^\d{4}-\d\d-\d\d \d\d:/.test(val)) {
+    const type = String(meta.dataType || '').toLowerCase();
+    if (type === 'date') return val.slice(0, 10);
+    if (/^time(tz)?( |$)/.test(type)) return val.slice(11);
+  }
+  return val;
+}
+
+// A value the column does not have yet: random draws first, then a walk through
+// what the generator and the column still allow. The walk continues where the
+// previous one stopped, so a nearly full column stays fast.
+function dfgUnique(genName, g, p, ctx, rng) {
+  const seen = ctx.seen, meta = ctx.meta;
+  const take = function (v) {
+    if (seen.has(String(v))) return false;
+    seen.add(String(v));
+    return true;
+  };
+  let v;
+  for (let i = 0; i < 20; i++) {
+    v = dfgFit(g.gen(p, ctx, rng), meta);
+    if (v === null || take(v)) return v;
+  }
+  const next = dfgWalk(genName, g, p, meta, v);
+  seen.at = seen.at || 0;
+  while ((v = next(seen.at)) !== undefined) {
+    seen.at++;
+    if (take(v)) return v;
+  }
+  throw new Error('"' + (ctx.field || genName) + '" is set to unique, but its type and options gave only ' +
+    seen.size + ' different value' + (seen.size === 1 ? '' : 's') +
+    '. Generate fewer rows, widen the options of the generator, or clear "unique".');
+}
+
+// next(i) → the i-th value of the walk, undefined past the end.
+function dfgWalk(genName, g, p, meta, sample) {
+  const none = function () { return undefined; };
+  if (genName === 'Enum' || genName === 'Custom list' || genName === 'Boolean') {
+    const all = genName === 'Boolean' ? [true, false] : dfgToList(p.values);
+    return function (i) { return i < all.length ? dfgFit(all[i], meta) : undefined; };
+  }
+  const family = meta && meta.family ? meta.family : g.family;
+  if (family === 'text') return dfgTextWalk(String(sample), meta ? meta.maxLength : 0);
+  if (genName === 'Date') {
+    const a = dfgParseDate(p.from, Date.UTC(2020, 0, 1)), b = dfgParseDate(p.to, Date.now());
+    const type = String((meta && meta.dataType) || '').toLowerCase();
+    const unit = type === 'date' ? 86400000 : 1000;
+    let count = Math.floor(Math.abs(b - a) / unit) + 1;
+    if (/^time(tz)?( |$)/.test(type)) count = Math.min(count, 86400);
+    return function (i) {
+      return i < count ? dfgFit(new Date(Math.min(a, b) + i * unit).toISOString().slice(0, 19).replace('T', ' '), meta) : undefined;
+    };
+  }
+  if (g.family !== 'number') return none;
+  let lo = dfgNum(p.min, 0), hi = dfgNum(p.max, 10000);
+  if (genName === 'Positive value') lo = Math.max(1, lo);
+  if (genName === 'Negative value') hi = Math.min(-1, hi);
+  if (lo > hi) { const t = lo; lo = hi; hi = t; }
+  const lim = dfgNumLimits(meta);
+  if (lim) { lo = Math.max(lo, lim[0]); hi = Math.min(hi, lim[1]); }
+  let scale = genName === 'Decimal' ? Math.max(0, dfgNum(p.scale, 2)) : 0;
+  if (meta && meta.family !== 'float' && meta.numericScale != null) scale = Math.min(scale, meta.numericScale);
+  if (meta && (meta.family === 'int' || meta.family === 'bigint')) scale = 0;
+  const f = Math.pow(10, scale), first = Math.ceil(lo * f), last = Math.floor(hi * f);
+  return function (i) { return first + i <= last ? (first + i) / f : undefined; };
+}
+
+// The sampled text with a counter: "Anna-1"; "jan.nowak+1@…" keeps an e-mail
+// valid. The text gives way to the counter when the column is short.
+function dfgTextWalk(s, max) {
+  const at = s.indexOf('@');
+  return function (i) {
+    const tag = i.toString(36);
+    if (!max) return at !== -1 ? s.slice(0, at) + '+' + tag + s.slice(at) : s + '-' + tag;
+    if (tag.length > max) return undefined;
+    const room = max - tag.length - 1;
+    const local = room - (s.length - at);
+    if (at !== -1 && local > 0) return s.slice(0, Math.min(at, local)) + '+' + tag + s.slice(at);
+    return room > 0 ? s.slice(0, room) + '-' + tag : tag;
+  };
 }
 
 // Guarantee uniqueness by weaving in rowIndex (unique per run). Sequence is

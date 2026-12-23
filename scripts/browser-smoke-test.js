@@ -308,6 +308,36 @@ async function run() {
     ok('the diagram rendered as SVG, not as raw syntax',
       await page.evaluate(() => !!document.querySelector('#arch-output svg')));
 
+    // Two modules with an entity of the same name: mermaid must accept the class
+    // written for each of them, and both must be found by their full name.
+    const twins = await page.evaluate(async () => {
+      const entity = (module, attribute) => ({ name: module + '.Order', shortName: 'Order', module: module, table: module.toLowerCase() + '$order', superName: null, attributes: [{ name: attribute, type: 'Decimal' }] });
+      const model = {
+        entities: [entity('Sales', 'Total'), entity('Crm', 'Score')],
+        associations: [{ one: 'Sales.Order', many: 'Crm.Order', name: 'Crm.Order_Order', shortName: 'Order_Order', cardinality: '1-*' }]
+      };
+      const json = window.archProjectEntities(model, null);
+      json.focus = 'Crm.Order';
+      document.getElementById('arch-input').value = JSON.stringify(json);
+      await window.archGenerate();
+      const found = () => {
+        document.getElementById('arch-entity-search').value = 'crm.order';
+        window.archSearchEntity();
+        return document.getElementById('arch-entity-search-status').textContent;
+      };
+      const out = document.getElementById('arch-output');
+      const diagram = { classes: [...out.querySelectorAll('svg g.node')].map(n => n.textContent.replace(/\s+/g, ' ').trim()).sort().join(' / '), text: out.textContent.slice(0, 200), found: found() };
+      window.archCanvasRender(model, 'Sales.Order', 1);
+      const canvas = { nodes: [...out.querySelectorAll('g.ac-entity')].map(n => n.getAttribute('data-entity')).sort().join(), found: found() };
+      document.getElementById('arch-entity-search').value = '';
+      return { diagram: diagram, canvas: canvas };
+    });
+    ok('entities with one name in two modules are two classes in the diagram',
+      /^Crm\.Order.*Score.* \/ Sales\.Order.*Total/.test(twins.diagram.classes), JSON.stringify(twins.diagram));
+    eq('...and are found by their full name', twins.diagram.found, 'Found.');
+    eq('...and are two entities on the canvas', twins.canvas.nodes, 'Crm.Order,Sales.Order');
+    eq('...where the search finds them too', twins.canvas.found, 'Found.');
+
     currentTool = 'telemetry-monitor';
     await page.evaluate(() => window.navigate('telemetry-monitor', null));
     await page.waitForFunction(() => typeof window.Chart !== 'undefined', { timeout: 30000 });

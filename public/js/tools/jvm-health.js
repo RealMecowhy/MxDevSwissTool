@@ -60,6 +60,8 @@ function jvmParseThreadDump(input) {
   if (m2eeJsonStr) {
     try {
       let jsonObj = JSON.parse(m2eeJsonStr);
+      // Any other JSON is no thread dump: this one holds lists of stack frames.
+      if (!Object.values(jsonObj).some(v => Array.isArray(v) && v.some(l => /^\s*(at\s|-\s|[\w$.\/<>@-]+\([^()]*\)\s*$)/.test(l)))) jsonObj = {};
       for (let threadName in jsonObj) {
         let traceArray = jsonObj[threadName];
         let traceStr = traceArray.join('\n');
@@ -115,6 +117,10 @@ function jvmParseThreadDump(input) {
 
   return { blocked, waiting, runnable, all };
 }
+
+// Pure. False for a text that is no thread dump: a CSV row can start with a quote
+// too, but no thread in it has a state.
+function jvmHasThreads(parsed) { return parsed.all.some(t => t.state !== 'UNKNOWN'); }
 
 // ── Group by lock (12.7) — every blocked thread bucketed by the lock id it's
 // waiting on, not just the subset already paired into a deadlock cycle below.
@@ -212,18 +218,26 @@ function analyzeThreadDump() {
     blockedThreads: blocked.slice(0, 25).map(function (t) { return (t.name.split('"')[1] || t.name); })
   };
 
+  if (!jvmHasThreads(parsed) && !deadlockCount) {
+    res.innerHTML = '<div class="notice notice-warning"><strong>No threads found.</strong> This text does not look like a thread dump: expected the output of <code>jstack</code> or of <code>show_all_thread_stack_traces</code>.</div>';
+    res.style.display = 'block';
+    return;
+  }
+
   let html = `<div style="display:flex;gap:var(--sp-4);margin-bottom:var(--sp-3)">
     <div class="card" style="flex:1;border-color:var(--danger)"><div class="card-body"><h3 style="color:var(--danger);margin:0">${blocked.length}</h3><div style="font-size:0.8rem">BLOCKED</div></div></div>
     <div class="card" style="flex:1;border-color:var(--warning)"><div class="card-body"><h3 style="color:var(--warning);margin:0">${waiting.length}</h3><div style="font-size:0.8rem">WAITING</div></div></div>
     <div class="card" style="flex:1;border-color:var(--success)"><div class="card-body"><h3 style="color:var(--success);margin:0">${runnable.length}</h3><div style="font-size:0.8rem">RUNNABLE</div></div></div>
   </div>`;
 
-  html += `<div class="card" style="margin-bottom:var(--sp-4); border-left: 4px solid ${blocked.length > 0 ? 'var(--danger)' : 'var(--success)'};">
+  html += `<div class="card" style="margin-bottom:var(--sp-4); border-left: 4px solid ${blocked.length > 0 || deadlockCount > 0 ? 'var(--danger)' : 'var(--success)'};">
     <div class="card-body">
       <h4 style="margin-top:0; margin-bottom:var(--sp-2)">Analysis Insight</h4>
       <p style="margin:0; font-size:0.9rem; color:var(--text-secondary); line-height:1.5;">`;
 
-  if (blocked.length === 0) {
+  if (blocked.length === 0 && deadlockCount > 0) {
+    html += `<strong style="color:var(--danger)">Deadlock.</strong> No thread is in the BLOCKED state, but the threads of the deadlock above cannot go on.`;
+  } else if (blocked.length === 0) {
     html += `<strong style="color:var(--success)">System looks healthy.</strong> No blocked threads were detected. <br/>
     &bull; <strong>${runnable.length} RUNNABLE</strong> threads were actively processing work (e.g. handling requests, running microflows).<br/>
     &bull; <strong>${waiting.length} WAITING</strong> threads are idle in thread pools (e.g. database connections, web server) waiting for new tasks. This high number is completely normal.`;
@@ -282,6 +296,11 @@ function jvmCompareDumpsClick() {
     out.style.display = 'block';
     return;
   }
+  if (![a, b].every(t => jvmHasThreads(jvmParseThreadDump(t)))) {
+    out.innerHTML = '<div class="notice notice-warning">No threads found in at least one of the two texts, so there is nothing to compare.</div>';
+    out.style.display = 'block';
+    return;
+  }
   const changes = jvmCompareDumps(a, b);
   if (!changes.length) {
     out.innerHTML = '<div class="notice notice-success">No thread state changes between the two dumps.</div>';
@@ -310,6 +329,7 @@ window.jvmCompareDumpsClick = jvmCompareDumpsClick;
 
 // Exposed for scripts/parser-test.js (pure functions, no DOM).
 window.jvmParseThreadDump = jvmParseThreadDump;
+window.jvmHasThreads = jvmHasThreads;
 window.jvmGroupByLock = jvmGroupByLock;
 window.jvmCompareDumps = jvmCompareDumps;
 // Incident Report source: the last analyzed thread dump. Point-in-time, so the

@@ -45,32 +45,47 @@ const PLM_GLOBAL = (typeof window !== 'undefined' ? window : self);
 const PLM_SAME_AS = 'Same as';
 
 // =========================================================================
-// JSON: walk the parsed sample into slots
+// JSON: scan the sample into slots
 // =========================================================================
+// JSON.parse() only validates. The slots come from the tokens of the text, so a
+// kept value is sent as written: a parsed number loses digits past 2^53.
 
-// steps  concrete location, e.g. ['order','lines',0,'sku'] — used to write
 // path   config identity, e.g. 'order.lines[].sku' — array indexes collapsed,
 //        so one UI row configures every element of an array
-function plmJsonSlots(value, steps, path, out) {
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      plmJsonSlots(value[i], steps.concat(i), path + '[]', out);
+// parts  the text between the slots, without the layout
+function plmJsonScan(text) {
+  JSON.parse(text);
+  const tokens = text.match(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g);
+  const slots = [];
+  const parts = [''];
+  let k = 0;
+  function copy() { parts[parts.length - 1] += tokens[k++]; }
+  function read(path) {
+    const t = tokens[k];
+    if (t === '{' || t === '[') {
+      copy();
+      while (tokens[k] !== '}' && tokens[k] !== ']') {
+        let child = path + '[]';
+        if (t === '{') {
+          const key = JSON.parse(tokens[k]);
+          child = path ? path + '.' + key : key;
+          copy();
+          copy();
+        }
+        read(child);
+        if (tokens[k] === ',') copy();
+      }
+      copy();
+      return;
     }
-    return;
+    const value = JSON.parse(t);
+    const type = value === null ? 'null' : typeof value;
+    slots.push({ path: path, name: plmLeafName(path), sample: type === 'number' ? t : value, raw: t, jsonType: type });
+    parts.push('');
+    k++;
   }
-  if (value && typeof value === 'object') {
-    Object.keys(value).forEach(function (k) {
-      plmJsonSlots(value[k], steps.concat(k), path ? path + '.' + k : k, out);
-    });
-    return;
-  }
-  out.push({
-    steps: steps,
-    path: path,
-    name: plmLeafName(path),
-    sample: value,
-    jsonType: value === null ? 'null' : typeof value
-  });
+  read('');
+  return { slots: slots, parts: parts };
 }
 
 function plmLeafName(path) {
@@ -280,6 +295,7 @@ function plmFieldsFromSlots(slots, origin, hints) {
       unique: false,
       occurrences: 1
     };
+    if (hint && hint.dateLike) f.dateLike = hint.dateLike;
     byPath[s.path] = f;
     fields.push(f);
   });
@@ -307,7 +323,7 @@ function plmUrlSlots(url) {
 // The single entry point the UI calls. Never throws: a malformed sample is a
 // typo, and an error message beats a stack trace.
 // hints — optional knowledge from an API specification, in two parts:
-//   { url:  { placeholderName: family | {family, enumValues} },
+//   { url:  { placeholderName: family | {family, enumValues, dateLike} },
 //     body: { fieldPath:       {family, enumValues} } }
 // A plain string is accepted for url entries so a caller with nothing but a
 // family stays simple.
@@ -318,16 +334,14 @@ function plmAnalyze(sampleText, urlTemplate, hints) {
   const result = { kind: kind, source: String(sampleText == null ? '' : sampleText), fields: [], error: '' };
 
   if (kind === 'json') {
-    let parsed;
+    let scan;
     try {
-      parsed = JSON.parse(result.source);
+      scan = plmJsonScan(result.source);
     } catch (e) {
       result.error = 'Not valid JSON: ' + e.message;
       return plmWithUrlFields(result, urlTemplate, urlHints);
     }
-    const slots = [];
-    plmJsonSlots(parsed, [], '', slots);
-    result.fields = plmFieldsFromSlots(slots, 'body', bodyHints);
+    result.fields = plmFieldsFromSlots(scan.slots, 'body', bodyHints);
   } else if (kind === 'xml') {
     result.fields = plmFieldsFromSlots(plmXmlSlots(result.source), 'body', bodyHints);
     if (result.fields.length === 0) result.error = 'No text or attribute values found in this XML.';
@@ -351,15 +365,13 @@ function plmWithUrlFields(result, urlTemplate, urlHints) {
 function plmSplitBySlots(text, slots) {
   const sorted = slots.slice().sort(function (a, b) { return a.start - b.start; });
   const parts = [];
-  const paths = [];
   let at = 0;
   sorted.forEach(function (s) {
     parts.push(text.slice(at, s.start));
-    paths.push(s.path);
     at = s.end;
   });
   parts.push(text.slice(at));
-  return { parts: parts, paths: paths };
+  return { parts: parts, slots: sorted };
 }
 
 function plmCompile(message) {
@@ -383,27 +395,22 @@ function plmCompile(message) {
   if (compiled.urlTemplate) {
     const u = plmSplitBySlots(compiled.urlTemplate, plmUrlSlots(compiled.urlTemplate));
     compiled.urlParts = u.parts;
-    compiled.urlPaths = u.paths;
+    compiled.urlSlots = u.slots;
   }
 
   if (kind === 'json') {
     try {
-      compiled.jsonTemplate = JSON.parse(message.source);
+      const j = plmJsonScan(message.source);
+      compiled.jsonParts = j.parts;
+      compiled.jsonSlots = j.slots;
     } catch (e) {
       compiled.error = 'Not valid JSON: ' + e.message;
       return compiled;
     }
-    const slots = [];
-    plmJsonSlots(compiled.jsonTemplate, [], '', slots);
-    compiled.jsonSlots = slots;
   } else if (kind === 'xml') {
-    // Scanned once and sorted once: plmSplitBySlots sorts internally, so a
-    // second unsorted copy here would silently pair a value with the wrong slot.
-    const slots = plmXmlSlots(message.source).sort(function (a, b) { return a.start - b.start; });
-    const x = plmSplitBySlots(message.source, slots);
+    const x = plmSplitBySlots(message.source, plmXmlSlots(message.source));
     compiled.xmlParts = x.parts;
-    compiled.xmlPaths = x.paths;
-    compiled.xmlSlots = slots;
+    compiled.xmlSlots = x.slots;
   }
 
   return compiled;
@@ -421,29 +428,41 @@ function plmRngFor(seed, index) {
   return PLM_GLOBAL.dfgRng ? PLM_GLOBAL.dfgRng(mixed) : Math.random;
 }
 
+// The Date generator writes "2025-01-30 10:15:00". A field whose sample is an ISO
+// date gets the sample's own form: date only, "T", fraction, time zone.
+function plmDateLike(value, like) {
+  const m = /^\d{4}-\d{2}-\d{2}(?:([T ])\d{2}:\d{2}(?:(:\d{2})(\.\d+)?)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(String(like == null ? '' : like).trim());
+  if (!m || typeof value !== 'string') return value;
+  const time = m[1] ? m[1] + value.slice(11, m[2] ? 19 : 16) + (m[3] || '').replace(/\d/g, '0') : '';
+  return value.slice(0, 10) + time + (m[4] || '');
+}
+
 // Values are produced PER SLOT (so repeated elements differ) but the first
 // value seen for a path is what "Same as" copies.
-function plmSlotValues(compiled, paths, index, rng, firstByPath) {
-  const values = new Array(paths.length);
+// undefined means "send the sample as written".
+function plmSlotValues(compiled, slots, index, rng, firstByPath) {
+  const values = new Array(slots.length);
   const copies = [];
 
-  for (let i = 0; i < paths.length; i++) {
-    const f = compiled.byPath[paths[i]];
-    if (!f || f.constant) { values[i] = undefined; continue; }   // keep the sample
+  for (let i = 0; i < slots.length; i++) {
+    const path = slots[i].path;
+    const f = compiled.byPath[path];
+    if (!f || f.constant) continue;
     if (f.gen === PLM_SAME_AS) { copies.push(i); continue; }
-    const v = PLM_GLOBAL.dfgGenerate
+    let v = PLM_GLOBAL.dfgGenerate
       ? PLM_GLOBAL.dfgGenerate(f.gen, f.params, { rowIndex: index, unique: !!f.unique }, rng)
       : f.sample;
+    if (f.gen === 'Date') v = plmDateLike(v, slots[i].sample || f.dateLike);
     values[i] = v;
-    if (!(paths[i] in firstByPath)) firstByPath[paths[i]] = v;
+    if (!(path in firstByPath)) firstByPath[path] = v;
   }
 
   // Pass two: every independent value now exists, so a reference can point
   // forward as happily as backward.
   copies.forEach(function (i) {
-    const f = compiled.byPath[paths[i]];
+    const f = compiled.byPath[slots[i].path];
     const ref = (f.params && f.params.ref) || '';
-    values[i] = ref in firstByPath ? firstByPath[ref] : f.sample;
+    if (ref in firstByPath) values[i] = firstByPath[ref];
   });
 
   return values;
@@ -472,12 +491,6 @@ function plmCoerceJson(value, sampleType) {
   return value;
 }
 
-function plmSetAtSteps(root, steps, value) {
-  let node = root;
-  for (let i = 0; i < steps.length - 1; i++) node = node[steps[i]];
-  node[steps[steps.length - 1]] = value;
-}
-
 function plmRender(compiled, index) {
   const rng = plmRngFor(compiled.seed, index);
   const firstByPath = {};
@@ -485,34 +498,30 @@ function plmRender(compiled, index) {
 
   // The URL goes first so a body field can copy a path parameter.
   if (compiled.urlParts) {
-    const vals = plmSlotValues(compiled, compiled.urlPaths, index, rng, firstByPath);
+    const vals = plmSlotValues(compiled, compiled.urlSlots, index, rng, firstByPath);
     let url = compiled.urlParts[0];
     for (let i = 0; i < vals.length; i++) {
-      const bare = String(compiled.urlPaths[i]).replace(/^url:/, '');
-      const raw = vals[i] === undefined ? '{' + bare + '}' : vals[i];
+      const raw = vals[i] === undefined ? '{' + compiled.urlSlots[i].name + '}' : vals[i];
       url += encodeURIComponent(String(raw)) + compiled.urlParts[i + 1];
     }
     out.url = url;
   }
 
-  if (compiled.kind === 'json' && compiled.jsonTemplate !== undefined) {
-    const paths = compiled.jsonSlots.map(function (s) { return s.path; });
-    const vals = plmSlotValues(compiled, paths, index, rng, firstByPath);
-    const doc = JSON.parse(JSON.stringify(compiled.jsonTemplate));
+  if (compiled.kind === 'json' && compiled.jsonParts) {
+    const vals = plmSlotValues(compiled, compiled.jsonSlots, index, rng, firstByPath);
+    let s = compiled.jsonParts[0];
     for (let i = 0; i < vals.length; i++) {
-      if (vals[i] === undefined) continue;
       const slot = compiled.jsonSlots[i];
-      plmSetAtSteps(doc, slot.steps, plmCoerceJson(vals[i], slot.jsonType));
+      s += (vals[i] === undefined ? slot.raw : JSON.stringify(plmCoerceJson(vals[i], slot.jsonType))) + compiled.jsonParts[i + 1];
     }
-    out.body = JSON.stringify(doc);
+    out.body = s;
   } else if (compiled.kind === 'xml' && compiled.xmlParts) {
-    const vals = plmSlotValues(compiled, compiled.xmlPaths, index, rng, firstByPath);
+    const vals = plmSlotValues(compiled, compiled.xmlSlots, index, rng, firstByPath);
     let s = compiled.xmlParts[0];
     for (let i = 0; i < vals.length; i++) {
       const slot = compiled.xmlSlots[i];
-      const keep = vals[i] === undefined;
-      const raw = keep ? slot.sample : vals[i];
-      const text = raw === null ? '' : (slot.xmlAttr ? plmXmlAttrEscape(raw) : plmXmlEscape(raw));
+      const v = vals[i];
+      const text = v === undefined ? slot.sample : (v === null ? '' : (slot.xmlAttr ? plmXmlAttrEscape(v) : plmXmlEscape(v)));
       s += text + compiled.xmlParts[i + 1];
     }
     out.body = s;

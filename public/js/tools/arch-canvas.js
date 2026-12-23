@@ -98,12 +98,13 @@ function archLayoutRadial(model, opts) {
   const entities = (opts.maxHops == null) ? allEntities
     : allEntities.filter(function (e) { return dist.has(e.name) && dist.get(e.name) <= opts.maxHops; });
 
-  const nodes = entities.map(function (e) {
+  const labels = window.archEntityLabels(entities.map(function (e) { return { name: e.shortName || e.name, fullName: e.name }; }));
+  const nodes = entities.map(function (e, i) {
     const isExp = expanded.has(e.name);
-    const size = archNodeSize(e, isExp);
+    const size = archNodeSize({ shortName: labels[i], attributes: e.attributes }, isExp);
     return {
       id: e.name,
-      shortName: e.shortName || e.name,
+      shortName: labels[i],
       module: String(e.name).indexOf('.') !== -1 ? String(e.name).split('.')[0] : '',
       // Anything the BFS never reached sits on an outer ring rather than on
       // top of the focus — it is still part of the picture.

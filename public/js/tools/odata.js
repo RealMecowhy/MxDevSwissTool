@@ -15,6 +15,11 @@ function odataFields() {
   };
 }
 
+// One slash between the base URL and the entity, however the two were typed.
+function odataResource(base, entity) {
+  return entity ? base.replace(/\/+$/, '') + '/' + entity.replace(/^\/+/, '') : base;
+}
+
 // Pure: the same base+entity+params join used by the colored preview, the
 // plain-text copy, and the Test button — one place decides what "the URL" is.
 function odataBuildUrl(f) {
@@ -25,7 +30,7 @@ function odataBuildUrl(f) {
   if (f.skip) params.push(['$skip', f.skip]);
   if (f.count) params.push(['$count', f.count]);
   if (f.format) params.push(['$format', f.format]);
-  let url = base + (f.entity ? '/' + f.entity : '');
+  let url = odataResource(base, f.entity);
   if (params.length) url += '?' + params.map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
   return url;
 }
@@ -40,8 +45,10 @@ function odataBuild() {
   if (f.skip) params.push(['$skip', f.skip]);
   if (f.count) params.push(['$count', f.count]);
   if (f.format) params.push(['$format', f.format]);
-  let html = '<span class="url-base">' + escHtml(f.base || 'https://your-app.mendixcloud.com/odata/Service/v1') + '</span>';
-  if (f.entity) html += '<span style="color:var(--text-primary)">' + '/' + escHtml(f.entity) + '</span>';
+  const base = f.base || 'https://your-app.mendixcloud.com/odata/Service/v1';
+  const shownBase = f.entity ? base.replace(/\/+$/, '') : base;
+  let html = '<span class="url-base">' + escHtml(shownBase) + '</span>';
+  if (f.entity) html += '<span style="color:var(--text-primary)">' + escHtml(odataResource(base, f.entity).slice(shownBase.length)) + '</span>';
   if (params.length) html += '<span class="url-sep">?</span>' + params.map(([k, v], i) => (i > 0 ? '<span class="url-sep">&amp;</span>' : '') + '<span class="url-param-name">' + k + '</span><span class="url-sep">=</span><span class="url-param-val">' + escHtml(v) + '</span>').join('');
   displayEl.innerHTML = html;
 }
@@ -59,11 +66,26 @@ function odataCopyUrl() {
 const ODATA_FILTER_FUNCS = { contains: true, startswith: true, endswith: true };
 let odataFilterRows = [{ attr: '', op: 'eq', value: '' }];
 
+// Everything here is OData v4, the version Mendix recommends: dates and null are
+// plain, an enumeration value is Namespace.Enumeration'Value'. A value typed in
+// single quotes is a string whatever it looks like.
+const ODATA_STRING = /^'(?:[^']|'')*'$/;
+const ODATA_PLAIN = [
+  ODATA_STRING,
+  /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/i,
+  /^[a-z_]\w*(\.[a-z_]\w*)+'[^']+'$/i
+];
+
 function odataFormatFilterValue(raw) {
   const v = String(raw == null ? '' : raw).trim();
   if (v === '') return v;
   if (/^-?\d+(\.\d+)?$/.test(v)) return v;
-  if (/^(true|false)$/i.test(v)) return v.toLowerCase();
+  if (/^(true|false|null)$/i.test(v)) return v.toLowerCase();
+  if (ODATA_PLAIN.some(re => re.test(v))) return v;
+  return odataQuote(v);
+}
+
+function odataQuote(v) {
   return "'" + v.replace(/'/g, "''") + "'";
 }
 
@@ -72,8 +94,10 @@ function odataBuildFilterExpr(rows) {
     .filter(r => r.attr && r.attr.trim() && String(r.value == null ? '' : r.value).trim() !== '')
     .map(r => {
       const attr = r.attr.trim();
-      const val = odataFormatFilterValue(r.value);
-      return ODATA_FILTER_FUNCS[r.op] ? r.op + '(' + attr + ',' + val + ')' : attr + ' ' + r.op + ' ' + val;
+      // The functions search a text, also when it looks like a number or a date.
+      const text = String(r.value).trim();
+      if (ODATA_FILTER_FUNCS[r.op]) return r.op + '(' + attr + ',' + (ODATA_STRING.test(text) ? text : odataQuote(text)) + ')';
+      return attr + ' ' + r.op + ' ' + odataFormatFilterValue(text);
     })
     .join(' and ');
 }
@@ -108,7 +132,7 @@ function odataRenderFilterRows() {
       <select aria-label="Filter operator" class="select select-sm" style="width:110px" onchange="window.odataUpdateFilterRow(${i},'op',this.value)">
         ${opts.map(o => `<option value="${o}"${r.op === o ? ' selected' : ''}>${o}</option>`).join('')}
       </select>
-      <input class="input input-mono input-sm" style="flex:1" placeholder="Value" value="${escHtml(r.value)}" oninput="window.odataUpdateFilterRow(${i},'value',this.value)">
+      <input class="input input-mono input-sm" style="flex:1" placeholder="Value" title="Numbers, dates (2026-01-31), true, false and null are sent as they are, anything else as text. Put the value in single quotes to send it as text." value="${escHtml(r.value)}" oninput="window.odataUpdateFilterRow(${i},'value',this.value)">
       <button type="button" class="btn btn-ghost btn-xs" onclick="window.odataRemoveFilterRow(${i})" title="Remove condition">&times;</button>
     </div>`).join('');
 }
@@ -117,7 +141,8 @@ function odataRenderFilterRows() {
 // A "tree of navigation properties" would need real association metadata,
 // which this tool has no connection to — this is honestly a path LIST builder
 // instead: each entry is one (optionally nested, e.g. "Orders/Items") expand
-// path, joined with commas into $expand.
+// path. OData v4 nests them as Orders($expand=Items) and allows a navigation
+// property once per level, so paths with the same start are merged.
 let odataExpandPaths = [''];
 
 window.odataAddExpandPath = function () {
@@ -135,8 +160,21 @@ window.odataUpdateExpandPath = function (idx, value) {
   odataSyncExpandExpr();
 };
 
+function odataBuildExpandExpr(paths) {
+  const tree = new Map();
+  paths.map(p => p.trim()).filter(Boolean).forEach(p => {
+    let node = tree;
+    (p.includes('(') ? [p] : p.split('/').filter(Boolean)).forEach(name => {
+      if (!node.has(name)) node.set(name, new Map());
+      node = node.get(name);
+    });
+  });
+  const print = node => [...node].map(([name, sub]) => name + (sub.size ? '($expand=' + print(sub) + ')' : '')).join(',');
+  return print(tree);
+}
+
 function odataSyncExpandExpr() {
-  document.getElementById('odata-expand').value = odataExpandPaths.map(p => p.trim()).filter(Boolean).join(',');
+  document.getElementById('odata-expand').value = odataBuildExpandExpr(odataExpandPaths);
   odataBuild();
 }
 
@@ -211,7 +249,7 @@ window.odataLoadFromHistory = function (url) {
   document.getElementById('odata-count').value = f.count;
   document.getElementById('odata-format').value = f.format;
   odataFilterRows = [{ attr: '', op: 'eq', value: '' }];
-  odataExpandPaths = f.expand ? f.expand.split(',') : [''];
+  odataExpandPaths = f.expand.includes('(') ? [f.expand] : f.expand.split(',');
   odataRenderFilterRows();
   odataRenderExpandPaths();
   odataBuild();
@@ -236,6 +274,7 @@ window.odataCopyUrl = odataCopyUrl;
 // Exposed for scripts/parser-test.js (pure functions, no DOM).
 window.odataBuildUrl = odataBuildUrl;
 window.odataBuildFilterExpr = odataBuildFilterExpr;
+window.odataBuildExpandExpr = odataBuildExpandExpr;
 window.odataFormatFilterValue = odataFormatFilterValue;
 window.odataParseUrl = odataParseUrl;
 

@@ -2280,6 +2280,33 @@ eq('advisor: partially resolved expression index is not compared',
   advise([ixFix({ name: 'plain', keyColumns: 'customer_id', keyAtts: 1 }),
           ixFix({ name: 'expr', keyColumns: 'customer_id', keyAtts: 2 })]).findings.length, 0);
 
+// Same column names, but one of the two serves queries the other cannot.
+[
+  ['a different sort direction', { options: '0 0' }, { options: '0 3' }],
+  ['a different operator class', { opclasses: '3124 3126' }, { opclasses: '3124 4217' }],
+  ['a different collation', { collations: '0 100' }, { collations: '0 950' }],
+  ['INCLUDE columns', { allAtts: 3 }, { allAtts: 2 }]
+].forEach(function (c) {
+  const two = { keyColumns: 'a,b', keyAtts: 2, allAtts: 2 };
+  eq('advisor: ' + c[0] + ' is not a duplicate',
+    advise([ixFix(Object.assign({}, two, { name: 'i1' }, c[1])), ixFix(Object.assign({}, two, { name: 'i2' }, c[2]))]).findings.length, 0);
+});
+eq('advisor: a varchar_pattern_ops index is not a redundant prefix',
+  advise([ixFix({ name: 'like', opclasses: '4217' }), ixFix({ name: 'wide', keyColumns: 'customer_id,b', keyAtts: 2, opclasses: '3126 3124' })]).findings.length, 0);
+eq('advisor: the same traits still make a redundant prefix',
+  advise([ixFix({ name: 'a', opclasses: '3126', options: '0' }), ixFix({ name: 'ab', keyColumns: 'customer_id,b', keyAtts: 2, opclasses: '3126 3124', options: '0 3' })]).findings[0].index, 'a');
+eq('advisor: the prefix rule is for btree only',
+  advise([ixFix({ name: 'g1', am: 'gist' }), ixFix({ name: 'g2', am: 'gist', keyColumns: 'customer_id,b', keyAtts: 2 })]).findings.length, 0);
+eq('advisor: an index of an exclusion constraint is never redundant',
+  advise([ixFix({ name: 'ex', am: 'gist', isExclusion: true }), ixFix({ name: 'plain', am: 'gist' })]).findings.map(function (f) { return f.index; }).join(), 'plain');
+eq('advisor: an invalid index does not make a working one redundant',
+  advise([ixFix({ name: 'works' }), ixFix({ name: 'broken', isValid: false, keyColumns: 'customer_id,b', keyAtts: 2 })]).findings.map(function (f) { return f.kind; }).join(), 'invalid-index');
+[[0, 1], [1, 0]].forEach(function (order) {
+  const pair = [ixFix({ name: 'orders_pkey', isPrimary: true, isUnique: true, keyColumns: 'id' }), ixFix({ name: 'idx_id', keyColumns: 'id' })];
+  eq('advisor: a duplicate of the primary key is found, key listed ' + (order[0] ? 'second' : 'first'),
+    advise(order.map(function (i) { return pair[i]; })).findings.map(function (f) { return f.kind + ' ' + f.index; }).join(), 'duplicate-index idx_id');
+});
+
 // -- invalid index --
 const invalid = advise([ixFix({ isValid: false, idxScan: 0 })]);
 eq('advisor: invalid index reported once', invalid.findings.length, 1);
@@ -2591,6 +2618,38 @@ const archSales = livedb.domainModelToArchJson(dmFull, ['Sales']);
 eq('domain→arch: association dropped when one end is filtered out',
   archSales.associations.length, 0);
 
+// ── Live DB — seed schema: what the ids of each table are built from ────────
+// A fake pg client: the entity has short_id 7, its table also holds a row of a
+// specialisation (short_id 9), which must not move the entity's own sequence.
+async function runSeedSchemaTests() {
+  const own = (7n << 48n) + 130n * 128n + 5n;
+  function client(withIdentifiers) {
+    return function () {
+      this.connect = this.end = async function () {};
+      this.query = async function (sql, params) {
+        if (/information_schema\.columns/.test(sql) && /mendixsystem\$entityidentifier/.test(sql)) return { rows: [{ n: withIdentifiers ? 3 : 0 }] };
+        if (/information_schema\.columns/.test(sql)) {
+          return { rows: ['shop$car', 'shop$empty'].map(function (t) { return { table_name: t, column_name: 'id', data_type: 'bigint', is_nullable: 'NO' }; }) };
+        }
+        if (/entityidentifier/.test(sql)) return { rows: [{ table_name: 'shop$car', short_id: 7, object_sequence: '201' }, { table_name: 'shop$empty', short_id: 8, object_sequence: '1' }] };
+        if (/MAX\(id\)/.test(sql)) {
+          if (/empty/.test(sql)) return { rows: [{ m: /COALESCE/.test(sql) ? '0' : null }] };
+          return { rows: [{ m: params && params.length && params[1] === String(8n << 48n) ? String(own) : String(9n << 48n) }] };
+        }
+        return { rows: [] };
+      };
+    };
+  }
+  const cfg = { host: 'localhost', port: 5432, user: 'u', password: 'p', database: 'd' };
+  const res = await livedb.runSeedSchema(client(true), cfg, { tables: ['shop$car', 'shop$empty'] });
+  eq('seed schema: each table reports its own entity number, sequence and highest id', JSON.stringify(res.ids), JSON.stringify({
+    shop$car: { shortId: '7', objectSequence: '201', maxId: String(own) }, shop$empty: { shortId: '8', objectSequence: '1', maxId: null }
+  }));
+  const plain = await livedb.runSeedSchema(client(false), cfg, { tables: ['shop$car'] });
+  eq('seed schema: without mendixsystem$entityidentifier the entity number stays unknown',
+    JSON.stringify(plain.ids), JSON.stringify({ shop$car: { shortId: null, objectSequence: null, maxId: String(9n << 48n) } }));
+}
+
 // ── Data Hub v0 — shared loaded-file summary and targets ────────────────────
 // The component is an IIFE that skips every DOM branch when `document` is
 // undefined, so requiring it in Node yields just the pure builders.
@@ -2727,6 +2786,20 @@ eq('xlsx: a negative serial has no date', global.xlsSerialToIso(-5, false), null
 // Floating point noise from Excel must not leak into the seconds field.
 eq('xlsx: near-integer serials snap to the second',
   global.xlsSerialToIso(45352.749999997, false), '2024-03-01T18:00:00');
+
+// ── Durations: [h]:mm counts hours past 24 and has no date ──────────────────
+{
+  const codes = ['[h]:mm', '[hh]:mm:ss', '[mm]:ss', '[ss]', '[$-409][h]:mm;@', 'hh:mm', 'mm:ss', '"[h]"0.0', '[Red]0.00', 'yyyy-mm-dd hh:mm'];
+  const xf = global.xlsParseStyles('<styleSheet><numFmts>' + codes.map((c, i) => '<numFmt numFmtId="' + (170 + i) + '" formatCode="' + c.replace(/"/g, '&quot;') + '"/>').join('') +
+    '</numFmts><cellXfs>' + codes.map((c, i) => '<xf numFmtId="' + (170 + i) + '"/>').join('') + '<xf numFmtId="46"/><xf numFmtId="45"/><xf numFmtId="14"/></cellXfs></styleSheet>').dateXf;
+  eq('xlsx duration: elapsed-time formats, built-in 46 included, are durations and no other is', xf.join(), 'duration,duration,duration,duration,duration,true,true,false,false,true,duration,true,true');
+  const cells = (values, date1904) => global.xlsParseSheet('<sheetData><row r="1">' + values.map(v => '<c s="' + v[0] + '"><v>' + v[1] + '</v></c>').join('') + '</row></sheetData>', { dateXf: xf, date1904: date1904 }).rows[0].join();
+  const durations = [[0, 1.5], [0, 0.5], [0, 0], [0, 1], [0, 1.1458333333333333], [10, 45352], [0, -0.0625]];
+  eq('xlsx duration: hours, minutes and seconds instead of a date in 1900', cells(durations, false), '36:00:00,12:00:00,00:00:00,24:00:00,27:30:00,1088448:00:00,-01:30:00');
+  eq('xlsx duration: the 1904 date system does not change it', cells(durations, true), cells(durations, false));
+  eq('xlsx duration: dates and times of day stay as they were', cells([[12, 45352], [9, 45353.5], [5, 0.5]], false), '2024-03-01,2024-03-02T12:00:00,12:00:00');
+  eq('xlsx duration: read as a number it is the serial again', ['36:00:00', '-01:30:00', '100:00:00'].map(v => global.xlsCoerceCell(v, 'number', false)).join(), '1.5,-0.0625,' + 100 / 24);
+}
 
 // ── ISO → Serial (inverse), column type override (11.4) ───────────────────
 eq('xlsx: ISO → serial round-trips a whole date', global.xlsIsoToSerial(global.xlsSerialToIso(45352, false), false), 45352);
@@ -3110,6 +3183,16 @@ eq('ddl: bracket-quoted column name', ddlMssql.tables[0].columns[1].name, 'Name'
 const ddlOracle = global.dfParseDdl('CREATE TABLE t (a VARCHAR2(50), b NUMBER(10,0), c NUMBER(10,2));');
 eq('ddl: Oracle VARCHAR2 recognised', ddlOracle.tables[0].columns[0].sqlType, 'varchar2');
 
+// `key`, `index` and `period` start a table-level clause only in some dialects;
+// in PostgreSQL they are ordinary column names.
+eq('ddl: columns named key, index and period survive', global.dfParseDdl(`CREATE TABLE t (
+  key varchar(50) NOT NULL, index integer CHECK (index > 0), period daterange, "key2" int, key_code text
+);`).tables[0].columns.map(function (c) { return c.name; }).join(), 'key,index,period,key2,key_code');
+eq('ddl: key varchar(max) is a column', global.dfParseDdl('CREATE TABLE t (key varchar(max));').tables.length, 1);
+eq('ddl: index and period clauses are still not columns', global.dfParseDdl(`CREATE TABLE t (
+  a int, b date, c date, KEY (a), KEY idx_a (a), INDEX \`ix\` (\`a\`), KEY date (b), INDEX ix2 NONCLUSTERED (a), KEY k USING BTREE (a), PERIOD FOR SYSTEM_TIME (b, c)
+);`).tables[0].columns.map(function (c) { return c.name; }).join(), 'a,b,c');
+
 // Nothing to parse must say so rather than return an empty success.
 eq('ddl: input without CREATE TABLE yields no tables', global.dfParseDdl('SELECT 1;').tables.length, 0);
 ok('ddl: input without CREATE TABLE explains itself', global.dfParseDdl('SELECT 1;').warnings.length > 0);
@@ -3219,6 +3302,12 @@ ok('schema: skipped column names the reason', /binary/i.test(built.skipped[0].re
 const allBinary = global.dfSchemaFromTable({ name: 't', columns: [{ name: 'a', sqlType: 'bytea' }] });
 eq('schema: a table of only binary columns yields no schema', allBinary.schema.length, 0);
 ok('schema: and says so', allBinary.notes.length > 0);
+
+eq('meta: a DDL column keeps its length, precision and scale',
+  global.dfParseDdl('CREATE TABLE t (a varchar(12), b numeric(10,3), c numeric, d timestamp(6));').tables[0].columns.map(function (c) {
+    const m = global.dfColumnMeta ? global.dfColumnMeta(c) : {};
+    return [m.family, m.maxLength, m.numericPrecision, m.numericScale].join('/');
+  }).join(' '), 'text/12// exact//10/3 exact/// date///');
 
 // ── Mendix attribute types (mendixsystem$attribute, via /livedb/model) ──────
 function mxGen(type, name) {
@@ -3349,6 +3438,8 @@ eq('literal: exact leaves an in-range value untouched when precision is known',
   global.seedSqlLiteral(42.5, { family: 'exact', numericScale: 2, numericPrecision: 5 }), '42.50');
 eq('literal: exact without a known precision is not clamped (unbounded numeric)',
   global.seedSqlLiteral(9999.99, { family: 'exact', numericScale: 2 }), '9999.99');
+eq('literal: a numeric column without a declared scale keeps the decimals',
+  global.seedSqlLiteral(6270.74, { family: 'exact', numericScale: null }), '6270.74');
 eq('literal: boolean true', global.seedSqlLiteral(true, { family: 'bool' }), 'true');
 eq('literal: boolean false', global.seedSqlLiteral(false, { family: 'bool' }), 'false');
 eq('literal: a date value is quoted',
@@ -3367,6 +3458,20 @@ ok('literal: two adjacent BigInt ids do not collapse to one value',
   global.seedSqlLiteral(9223372036854776n, { family: 'bigint' }));
 eq('literal: a BigInt FK is exact for an int column too',
   global.seedSqlLiteral(9007199254740993n, { family: 'int' }), '9007199254740993');
+
+// ── Id plan ─────────────────────────────────────────────────────────────────
+// id = short_id * 2^48 + sequence * 128 + low bits; object_sequence is the next free one.
+const planOf = function (info, count, version) {
+  if (!global.seedIdPlan) return [];
+  const p = global.seedIdPlan(info, count, version);
+  return [p.first >> 48n, (p.first & ((1n << 48n) - 1n)) >> 7n, p.step, p.nextSequence].map(String);
+};
+eq('ids: an empty table starts in the range of its own entity',
+  planOf({ shortId: '7', objectSequence: '1', maxId: null }, 10, '11.12.0').join(), '7,1,128,11');
+eq('ids: the sequence of the runtime is continued', planOf({ shortId: '7', objectSequence: '201', maxId: String((7n << 48n) + 130n * 128n + 5n) }, 10, '10.24.9').join(), '7,201,128,211');
+eq('ids: rows already past the sequence are not hit', planOf({ shortId: '7', objectSequence: '101', maxId: String((7n << 48n) + 500n * 128n + 127n) }, 10, '11.12.0').join(), '7,501,128,511');
+eq('ids: on a runtime that was not checked the counter is left alone', planOf({ shortId: '7', objectSequence: '201', maxId: null }, 10, '9.24.23')[3], 'null');
+eq('ids: without an entity number they follow the highest id', planOf({ shortId: null, objectSequence: null, maxId: '41' }, 10, '11.12.0').join(), '0,0,1,null');
 
 // (value generation moved to the shared engine — see "generator engine" tests)
 
@@ -3448,6 +3553,40 @@ eq('gen: unique e-mails never collide across 1000 rows', Object.keys(mails).leng
 ok('gen: a unique e-mail is still a valid address',
   /^[^@\s]+@[^@\s]+$/.test(global.dfgGenerate('Email', {}, { unique: true, rowIndex: 7 }, gRng)));
 
+// With a column contract and a shared set: unique AND fitting, or an error.
+function uniqueRun(gen, params, meta, count) {
+  const seen = new Set(), out = [];
+  try {
+    for (let r = 0; r < count; r++) out.push(global.dfgGenerate(gen, params, { rowIndex: r, unique: true, seen: seen, meta: meta, field: 'col' }, gRng));
+  } catch (e) { return { error: e.message, out: out }; }
+  return { out: out, distinct: new Set(out.map(String)).size };
+}
+const uqInt = uniqueRun('Positive value', { max: 1000 }, { family: 'int', dataType: 'integer' }, 1000);
+eq('unique: int4 values never repeat', uqInt.distinct, 1000);
+ok('unique: ...and stay inside the range of the generator', uqInt.out.every(function (n) { return n >= 1 && n <= 1000; }));
+ok('unique: smallint values fit the column', uniqueRun('Integer', { min: 1, max: 900000 }, { family: 'int', dataType: 'smallint' }, 3000)
+  .out.every(function (n) { return n >= 1 && n <= 32767; }));
+const uqText = uniqueRun('Name', {}, { family: 'text', maxLength: 5 }, 1000);
+eq('unique: a short text column gets no duplicates', uqText.distinct, 1000);
+ok('unique: ...and no text longer than the column', uqText.out.every(function (t) { return t.length <= 5; }));
+const uqDec = uniqueRun('Decimal', { min: 0, max: 5, scale: 4 }, { family: 'exact', numericPrecision: 5, numericScale: 2 }, 501);
+eq('unique: decimals differ at the scale the column keeps', uqDec.distinct, 501);
+const uqDay = uniqueRun('Date', { from: '2025-01-01', to: '2025-12-31' }, { family: 'date', dataType: 'date' }, 365);
+eq('unique: a date column gets different days', uqDay.distinct, 365);
+ok('unique: ...without a time part', /^2025-\d\d-\d\d$/.test(uqDay.out[0]));
+ok('unique: e-mails that fit keep a valid shape', uniqueRun('Email', {}, { family: 'text', maxLength: 40 }, 500)
+  .out.every(function (m) { return m.length <= 40 && /^[^@\s]+@example\.com$/.test(m); }));
+[['a boolean', 'Boolean', {}, { family: 'bool' }, 3, 2],
+  ['an enumeration', 'Enum', { values: ['New', 'Paid'] }, { family: 'text', maxLength: 10 }, 3, 2],
+  ['a one-character text', 'String', {}, { family: 'text', maxLength: 1 }, 100, 36],
+  ['a small range', 'Number', { min: 1, max: 5 }, { family: 'int', dataType: 'integer' }, 6, 5]
+].forEach(function (c) {
+  const res = uniqueRun(c[1], c[2], c[3], c[4]);
+  ok('unique: ' + c[0] + ' that runs out of values says so', /"col" is set to unique/.test(res.error || '') && res.out.length === c[5], JSON.stringify(res.error) + ' after ' + res.out.length);
+});
+eq('fit: a value that is not unique is cut to the column as well',
+  global.dfgGenerate('Constant', { value: 'abcdefgh' }, { rowIndex: 0, meta: { family: 'text', maxLength: 3 } }, gRng), 'abc');
+
 // ── metadata for the UI ──
 var meta = global.dfgList();
 ok('gen: dfgList exposes generators with params', Array.isArray(meta) && meta.length > 15);
@@ -3492,6 +3631,95 @@ eq('output mendix-rest: null values are preserved, not dropped', oRest[1].Note, 
 ok('output mendix-rest: $entityType is always the first key (visible at a glance)', Object.keys(oRest[0])[0] === '$entityType');
 eq('output mendix-rest: no entityType supplied uses a visible placeholder, never a guess', JSON.parse(global.dfoMendixRest(oCols, oRows, {}))[0]['$entityType'], 'Module.Entity');
 ok('output mendix-rest: dispatcher routes to it too', global.dfoSerialize('mendix-rest', oCols, oRows, { entityType: 'X.Y' }) === global.dfoMendixRest(oCols, oRows, { entityType: 'X.Y' }));
+
+// ── The wizard: the whole SQL script from a model and a column contract ─────
+{
+  const wizSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'tools', 'data-factory.js'), 'utf8').replace(/^export\s+/gm, '');
+  const fakeEls = { 'dfw-ddl': { value: '' }, 'dfw-ddl-msg': {} };
+  const wiz = new Function('document', wizSrc + '\nreturn { dfw: dfw, cols: dfwColsFromEntity, sql: dfwBuildSql, flat: dfwFlatCols };')(
+    { getElementById: function (id) { return fakeEls[id] || null; } });
+  const dfw = wiz.dfw;
+  const col = function (name, dataType, extra) { return Object.assign({ column: name, dataType: dataType, isNullable: name === 'id' ? 'NO' : 'YES', hasDefault: false }, extra || {}); };
+  const attr = function (name, type) { return { name: name, column: name.toLowerCase(), type: type }; };
+  const vehicle = { name: 'Shop.Vehicle', table: 'shop$vehicle', superName: null, attributes: [attr('Plate', 'String(8)'), attr('submetaobjectname', 'String(255)')] };
+  const car = { name: 'Shop.Car', table: 'shop$car', superName: 'Shop.Vehicle', attributes: [attr('Doors', 'Integer'), attr('Fuel', 'Enum')] };
+  const trip = { name: 'Shop.Trip', table: 'shop$trip', superName: null, attributes: [attr('Km', 'Decimal')] };
+  dfw.model = { meta: { mendixVersion: '11.12.0' }, entities: [vehicle, car, trip],
+    associations: [{ storage: 'column', one: 'Shop.Car', many: 'Shop.Trip', cardinality: '1-*', columns: ['shop$trip_car'] }] };
+  dfw.detail = {
+    columns: {
+      shop$vehicle: [col('id', 'bigint'), col('plate', 'character varying', { maxLength: 8 }), col('submetaobjectname', 'character varying', { maxLength: 255 })],
+      shop$car: [col('id', 'bigint'), col('doors', 'integer'), col('fuel', 'character varying', { maxLength: 8 })],
+      shop$trip: [col('id', 'bigint'), col('km', 'numeric', { numericPrecision: 28, numericScale: 8 }), col('shop$trip_car', 'bigint')]
+    },
+    uniqueColumns: ['shop$vehicle|plate'], existingIds: {},
+    ids: { shop$vehicle: { shortId: '5', objectSequence: '1', maxId: null }, shop$car: { shortId: '6', objectSequence: '1', maxId: null }, shop$trip: { shortId: '7', objectSequence: '301', maxId: null } }
+  };
+  dfw.mode = 'multi';
+  dfw.sel = { 'Shop.Car': { count: 40 }, 'Shop.Trip': { count: 60 } };
+  dfw.order = ['Shop.Car', 'Shop.Trip'];
+  dfw.order.forEach(function (n) { dfw.colsByEntity[n] = wiz.cols(dfw.model.entities.find(function (e) { return e.name === n; }), dfw.detail); });
+
+  // table → [{ column: literal }]
+  const parseInserts = function (sql) {
+    const out = {};
+    const re = /INSERT INTO "([^"]+)" \(([^)]*)\) VALUES\n([\s\S]*?);\n/g;
+    let m;
+    while ((m = re.exec(sql + '\n'))) {
+      const names = m[2].split(', ').map(function (n) { return n.replace(/"/g, ''); });
+      out[m[1]] = m[3].split(',\n').map(function (line) {
+        const cells = line.trim().slice(1, -1).split(', '), row = {};
+        names.forEach(function (n, i) { row[n] = cells[i]; });
+        return row;
+      });
+    }
+    return out;
+  };
+  let sql = wiz.sql(0, false);
+  let t = parseInserts(sql);
+  const upper = function (rows) { return Array.from(new Set((rows || []).map(function (r) { return String(BigInt(r.id) >> 48n); }))).join(); };
+  eq('wizard: the ids of each entity carry its own number', upper(t.shop$car) + ' ' + upper(t.shop$trip), '6 7');
+  const carIds = new Set((t.shop$car || []).map(function (r) { return r.id; }));
+  ok('wizard: foreign keys point at the generated rows', t.shop$trip.every(function (r) { return r.shop$trip_car === 'NULL' || carIds.has(r.shop$trip_car); }));
+  eq('wizard: a specialised entity gets a row with the same id in the table of its parent',
+    (t.shop$vehicle || []).map(function (r) { return r.id; }).join(), (t.shop$car || []).map(function (r) { return r.id; }).join());
+  ok('wizard: ...written before its own row', sql.indexOf('INSERT INTO "shop$vehicle"') !== -1 && sql.indexOf('INSERT INTO "shop$vehicle"') < sql.indexOf('INSERT INTO "shop$car"'));
+  ok('wizard: ...which names the specialisation', (t.shop$vehicle || [{}]).every(function (r) { return r.submetaobjectname === "'Shop.Car'"; }));
+  eq('wizard: ...with unique inherited values', new Set((t.shop$vehicle || []).map(function (r) { return r.plate; })).size, 40);
+  eq('wizard: an enumeration without values is NULL, not an empty text', Array.from(new Set(t.shop$car.map(function (r) { return r.fuel; }))).join(), 'NULL');
+  ok('wizard: ...and the script names it', /no allowed values were given for Car\.fuel/.test(sql));
+  ok('wizard: the counter of the runtime moves past the new ids', /GREATEST\("object_sequence", 361\)\n WHERE "id" = \(SELECT "id" FROM "mendixsystem\$entity" WHERE "table_name" = 'shop\$trip'\)/.test(sql));
+  ok('wizard: the script still does not commit', !/^\s*COMMIT/m.test(sql) && /^BEGIN;$/m.test(sql));
+
+  dfw.model.meta.mendixVersion = '9.24.23';
+  sql = wiz.sql(0, false);
+  ok('wizard: on a runtime that was not checked the counter is not touched, and the script says so', !/UPDATE/.test(sql) && /Mendix 9\.24\.23 counts there is not verified/.test(sql));
+  dfw.model.meta.mendixVersion = '11.12.0';
+  dfw.sel = { 'Shop.Car': { count: 30 }, 'Shop.Vehicle': { count: 30 } };
+  dfw.order = ['Shop.Vehicle', 'Shop.Car'];
+  dfw.colsByEntity['Shop.Vehicle'] = wiz.cols(vehicle, dfw.detail);
+  sql = wiz.sql(0, false);
+  ok('wizard: a generalisation names itself in its own rows', /'Shop\.Vehicle'\)/.test(sql) && /'Shop\.Car'\)/.test(sql));
+
+  // One table: the inherited columns are there for the file formats too.
+  dfw.mode = 'single'; dfw.tableName = 'shop$car'; dfw.count = 5; dfw.order = ['_single'];
+  dfw.colsByEntity = { _single: wiz.cols(car, dfw.detail) };
+  eq('wizard: inherited attributes are offered for review', wiz.flat('_single').map(function (c) { return c.field; }).join(), 'doors,fuel,plate');
+  t = parseInserts(wiz.sql(0, false));
+  eq('wizard: one specialised table also fills the parent', Object.keys(t).join(), 'shop$vehicle,shop$car');
+
+  // Pasted DDL: the declared sizes reach the script.
+  dfw.mode = 'manual'; dfw.model = null; dfw.detail = null; dfw.count = 60;
+  fakeEls['dfw-ddl'].value = 'CREATE TABLE shop (id bigint, key varchar(4) NOT NULL, price numeric(8,2), rate numeric(6,4), qty smallint);';
+  global.dfwParseDdl();
+  t = parseInserts(wiz.sql(0, false));
+  const ddlRows = t.shop || [];
+  eq('wizard: a DDL column named key reaches the script', Object.keys(ddlRows[0] || {}).join(), 'id,key,price,rate,qty');
+  ok('wizard: a DDL text length is respected', ddlRows.every(function (r) { return r.key && r.key.length <= 6; }));
+  ok('wizard: a DDL decimal keeps its scale', ddlRows.every(function (r) { return /^\d+\.\d{2}$/.test(r.price); }) && ddlRows.some(function (r) { return !/\.00$/.test(r.price); }));
+  ok('wizard: ...and stays inside its precision', ddlRows.every(function (r) { return Number(r.rate) < 100 && /\.\d{4}$/.test(r.rate); }));
+  ok('wizard: without a database the script says that the entity number is not known', /WARNING: Mendix keeps a number of the entity/.test(wiz.sql(0, false)));
+}
 
 // =========================================================================
 // SQL / OQL FORMATTING ENGINE
@@ -3839,6 +4067,35 @@ eq('jwt: JWKS key selected by matching kid', global.jwtSelectJwk({ keys: [jwkA, 
 eq('jwt: JWKS falls back to matching kty when no kid matches', global.jwtSelectJwk({ keys: [jwkA, jwkB] }, { alg: 'RS256', kid: 'unknown' }).kid, 'key-a');
 eq('jwt: a bare JWK (not a JWKS) is used directly', global.jwtSelectJwk(jwkA, { alg: 'RS256' }).kid, 'key-a');
 
+// A document whose elements are made on first use, for the parts of a tool that only write to it.
+// `values` presets element values by id; `run` gets the elements and its result is returned.
+function withFakeDocument(values, run) {
+  const saved = global.document, els = {};
+  const el = id => els[id] || (els[id] = { value: values[id] === undefined ? '' : values[id], innerHTML: '', textContent: '', style: {}, checked: false, addEventListener: () => {}, querySelectorAll: () => [] });
+  global.document = { getElementById: el, querySelectorAll: () => [], querySelector: () => null };
+  try { return run(el); } finally { global.document = saved; }
+}
+{
+  const part = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const show = payload => withFakeDocument({ 'jwt-input': part({ alg: 'RS256', jwk: { kty: 'RSA' } }) + '.' + part(payload) + '.x' }, el => {
+    global.jwtDecode();
+    return { header: el('jwt-header-table').innerHTML, claims: el('jwt-payload-table').innerHTML, status: el('jwt-status-banner').innerHTML, line: el('jwt-timeline').innerHTML };
+  });
+  const now = Math.floor(Date.now() / 1000);
+  const roles = show({ realm_access: { roles: ['admin', '<b>'] }, resource_access: { shop: { roles: ['view'] } }, aud: ['a', 'b'], note: null });
+  ok('jwt: roles inside objects are readable', roles.claims.indexOf('{&quot;roles&quot;:[&quot;admin&quot;,&quot;&lt;b&gt;&quot;]}') !== -1 && roles.claims.indexOf('{&quot;shop&quot;:{&quot;roles&quot;:[&quot;view&quot;]}}') !== -1 && !/\[object/.test(roles.claims + roles.header), roles.claims);
+  const early = show({ iat: now, nbf: now + 600, exp: now + 3600 });
+  ok('jwt: a token whose nbf is in the future is not valid yet', /Token Not Valid Yet.*in 10 min/.test(early.status) && !/Token Valid/.test(early.status), early.status);
+  ok('jwt: ...also without exp', /Token Not Valid Yet/.test(show({ nbf: now + 600 }).status));
+  const noIat = show({ exp: now + 3600 });
+  ok('jwt: without iat no issue date and no lifetime is made up', /Token Valid/.test(noIat.status) && /Issued: not in the token/.test(noIat.line) && !/1970|Lifetime|jwt-progress/.test(noIat.line), noIat.line);
+  const full = show({ iat: now - 1800, nbf: now - 1800, exp: now + 1800 });
+  ok('jwt: a token with every time claim shows its lifetime as before', /Token Valid/.test(full.status) && /Lifetime: 60 min &mdash; 50% remaining/.test(full.line) && /width:50/.test(full.line), full.line);
+  const st = (p, t) => global.jwtTimeState(p, t).state;
+  eq('jwt: the state around nbf and exp', [99, 100, 200, 201].map(t => st({ nbf: 100, exp: 200 }, t)).join(), 'early,valid,valid,expired');
+  eq('jwt: no exp, exp 0, exp in quotes', [{}, { exp: 0 }, { exp: '200' }].map(p => st(p, 201)).join(), 'no-exp,expired,expired');
+}
+
 // =========================================================================
 // ENCODER / DECODER — auto-detect, recursive decode, binary round-trip (10.1)
 // =========================================================================
@@ -3869,6 +4126,27 @@ const b64 = global.encBytesToBase64(rawBytes);
 const roundTrip = global.encBase64ToBytes(b64);
 ok('encoder binary round-trip: byte-for-byte identical', roundTrip.length === rawBytes.length && rawBytes.every((b, idx) => roundTrip[idx] === b));
 
+// Pasting never changes the tab: what Encode does next is what the user chose.
+{
+  const paste = (mode, text) => withFakeDocument({}, el => {
+    global.encSetMode(mode);
+    el('enc-input').value = text;
+    global.encOnInput();
+    const r = { auto: el('enc-output').value, status: el('enc-status').textContent };
+    global.encEncode();
+    r.encoded = el('enc-output').value; r.after = el('enc-status').textContent;
+    return r;
+  });
+  const b64 = Buffer.from('Hello Mendix world').toString('base64');
+  eq('encoder paste: Base64-looking text on the URL tab is still URL-encoded', paste('url', b64 + '==').encoded, encodeURIComponent(b64 + '=='));
+  eq('encoder paste: %20 on the Base64 tab is still Base64-encoded', paste('base64', 'a%20b').encoded, Buffer.from('a%20b').toString('base64'));
+  const other = paste('base64', 'a%20b');
+  ok('encoder paste: the other encoding is only named', /looks like URL encoding/.test(other.status) && other.auto === '', other.status);
+  const same = paste('base64', b64);
+  eq('encoder paste: text in the encoding of the tab is decoded at once', same.auto, 'Hello Mendix world');
+  eq('encoder paste: the note about decoding goes away with Encode', same.after, '');
+}
+
 // =========================================================================
 // TIMESTAMP CONVERTER — epoch-aware parsing, Mendix token preview (10.2)
 // =========================================================================
@@ -3880,6 +4158,31 @@ eq('timestamp parse: 10-digit epoch s', global.tsParseDate('1716220800').getTime
 eq('timestamp parse: ISO 8601 string', global.tsParseDate('2024-05-20T12:00:00Z').getTime(), Date.parse('2024-05-20T12:00:00Z'));
 eq('timestamp parse: unparseable input returns null, not a throw', global.tsParseDate('not a date'), null);
 eq('timestamp parse: empty input returns null', global.tsParseDate(''), null);
+
+const tsAt = raw => { const d = global.tsParseDate(raw); return d && d.toISOString(); };
+eq('timestamp parse: seconds before 2001', tsAt('946684800'), '2000-01-01T00:00:00.000Z');
+eq('timestamp parse: the epoch itself', tsAt('0'), '1970-01-01T00:00:00.000Z');
+eq('timestamp parse: one day in seconds', tsAt('86400'), '1970-01-02T00:00:00.000Z');
+eq('timestamp parse: 10 digits are the last seconds', tsAt('9999999999'), '2286-11-20T17:46:39.000Z');
+eq('timestamp parse: 11 digits are the first milliseconds', tsAt('10000000000'), '1970-04-26T17:46:40.000Z');
+eq('timestamp parse: 12-digit milliseconds', tsAt('946684800000'), '2000-01-01T00:00:00.000Z');
+eq('timestamp parse: negative seconds', tsAt('-86400'), '1969-12-31T00:00:00.000Z');
+eq('timestamp parse: negative milliseconds', tsAt('-86400000000'), '1967-04-07T00:00:00.000Z');
+eq('timestamp parse: four digits stay a year', global.tsParseDate('2024').getUTCFullYear(), 2024);
+eq('timestamp parse: 20240520 is not guessed at', tsAt('20240520'), null);
+eq('timestamp parse: 14 digits and more are not guessed at', tsAt('1716220800000000'), null);
+{
+  const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'tools', 'timestamp.js'), 'utf8').replace(/^export\s+/gm, '');
+  const convert = new Function('window', src + '; return tsConvert;')(global);
+  const savedTz = process.env.TZ;
+  const local = (zone, iso) => {
+    process.env.TZ = zone;
+    return withFakeDocument({ 'ts-input': iso, 'ts-tz-select': 'UTC' }, el => { convert(); return (/ISO 8601 \(Local\).*?title="Click to copy">([^<]*)/.exec(el('ts-grid').innerHTML) || [])[1]; });
+  };
+  const got = [local('Europe/Warsaw', '2024-07-01T12:00:00Z'), local('Europe/Warsaw', '2024-01-01T12:00:00Z'), local('America/St_Johns', '2024-07-01T12:00:00Z')];
+  if (savedTz === undefined) delete process.env.TZ; else process.env.TZ = savedTz;
+  eq('timestamp: the local time has the offset of its own date, in summer and in winter', got.join(' '), '2024-07-01T14:00:00.000+02:00 2024-01-01T13:00:00.000+01:00 2024-07-01T09:30:00.000-02:30');
+}
 
 // Data-driven rule: only tokens whose value is unambiguous by construction —
 // no EndOf* (Mendix docs don't pin the boundary) and BeginOfCurrentWeek(UTC)
@@ -3931,6 +4234,17 @@ eq('regex run: isMatch mode anchors to the whole string', rxRun('\\d+', 'g', 'ab
 eq('regex run: isMatch mode accepts a full match', rxRun('\\d+', 'g', '123', { isMatchMode: true }).matches.length, 1);
 eq('regex run: isMatch mode does not change the replace preview', rxRun('\\d+', 'g', 'abc 123', { isMatchMode: true, replacement: '#' }).replaced, 'abc #');
 eq('regex run: zero-length matches do not loop forever', rxRun('x*', 'g', 'ab').matches.length, 3);
+{
+  const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'tools', 'regex.js'), 'utf8').replace(/^export\s+/gm, '');
+  const render = new Function('window', src + '; return regexRender;')({});
+  const shown = (pattern, test, extra) => withFakeDocument({}, el => {
+    render(rxRun(pattern, 'g', test, extra), test);
+    return el('regex-stats').innerHTML.replace(/<[^>]*>/g, '') + ' | ' + el('regex-matches').innerHTML.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  });
+  eq('regex show: an empty match is a match', shown('\\d*', '', { isMatchMode: true }), '1 match | Match 1 (Index: 0) (empty match)');
+  eq('regex show: empty matches are counted and listed with the others', shown('\\d*', 'a1'), '3 matches | Match 1 (Index: 0) (empty match) Match 2 (Index: 1) 1 Match 3 (Index: 2) (empty match)');
+  eq('regex show: no match stays no match', shown('\\d+', 'abc'), '0 matches | No matches found');
+}
 rxPresets.forEach(p => ok('regex run: preset "' + p.id + '" compiles', rxRun(p.pattern, p.flags, 'x').error === null));
 // The Worker is built from the function's own source, so it must not lean on
 // anything outside itself.
@@ -4172,6 +4486,33 @@ csCategoriesEmitted.forEach(function (c) {
   ok('sanitizer why-matters: "' + c + '" has a non-empty tooltip', typeof global.CS_WHY_MATTERS[c] === 'string' && global.CS_WHY_MATTERS[c].length > 20);
 });
 
+// UTF-8 text read with the wrong codepage, and correct text that looks like it.
+{
+  const clean = text => withFakeDocument({ 'char-sanitizer-input': text }, el => {
+    ['cs-clean-mojibake', 'cs-opt-mojibake'].forEach(id => { el(id).checked = true; });
+    global.sanitizeAnalyze();
+    return el('char-sanitizer-output-text').value;
+  });
+  const read = {
+    CP1250: t => new TextDecoder('windows-1250').decode(Buffer.from(t, 'utf8')),
+    CP1252: t => new TextDecoder('windows-1252').decode(Buffer.from(t, 'utf8')),
+    'ISO-8859-1': t => Buffer.from(t, 'utf8').toString('latin1')
+  };
+  const letters = 'ąćęłńóśźżĄĆĘŁŃÓŚŹŻ';
+  const text = letters + ' ' + Array.from(letters).join(' ') + '\nSą książą, krążą, łódź „JUŻ” TEŻ, BYĆ – WRÓĆ… ŹDŹBŁO; Oś.';
+  Object.keys(read).forEach(codepage => {
+    eq('sanitizer mojibake: all 18 Polish letters come back from ' + codepage, clean(read[codepage](text)), text);
+  });
+  ['SMÅ BARN', 'PÅ\u00A0LAND', '«SMÅ» og «PÅ»', '»SMÅ»', '‹PÅ›', 'HYVÄ… ÄLÄ…', 'MANHÃ“', 'ÅÄÖ åäö', 'Zażółć gęślą jaźń', 'São Paulo, CASĂ, VĹČ', 'Grüße, Ärger, Âge'].forEach(t => {
+    eq('sanitizer mojibake: correct text stays: ' + t, clean(t), t);
+  });
+  eq('sanitizer mojibake: the inspector marks what the cleaning repairs', withFakeDocument({ 'char-sanitizer-input': 'HYVÄ… Å»aba' }, el => {
+    el('cs-opt-mojibake').checked = true;
+    global.sanitizeAnalyze();
+    return (el('char-sanitizer-preview').innerHTML.match(/data-cs-index="\d+"/g) || []).join();
+  }), 'data-cs-index="6"');
+}
+
 // =========================================================================
 // MARKDOWN — Mendix snippet library (11.5; "Copy as HTML" already existed)
 // =========================================================================
@@ -4203,6 +4544,17 @@ ok('markdown: a relative image is an image', /<img src="assets\/shot\.png" alt="
 ok('markdown: an image on another host is a button, not an image', /<button[^>]*data-src="https:\/\/example\.test\/a\.png"/.test(mdP('![a](https://example.test/a.png)')) && !/<img/.test(mdP('![a](https://example.test/a.png)')));
 ok('markdown: ...until that URL is allowed', /<img src="https:\/\/example\.test\/a\.png" alt="a">/.test(mdP('![a](https://example.test/a.png)', u => u === 'https://example.test/a.png')));
 ok('markdown: a quote in a URL cannot leave the attribute', !/" onerror=/.test(mdP('![a](https://example.test/a.png" onerror="x)', () => true)));
+
+// Code stays as typed: no other rule reaches into it.
+eq('markdown: underscores and stars in inline code are text', mdP('Call `ACT_Order_Save` and `a*b*c`, _now_.'), '<p>Call <code>ACT_Order_Save</code> and <code>a*b*c</code>, <em>now</em>.</p>');
+eq('markdown: a code block is not formatted either', mdP('```java\n# x_y_z\n- a\n\n`b`\n```'), '<pre><code># x_y_z\n- a\n\n`b`</code></pre>');
+ok('markdown: a code block between single backticks leaves nothing behind', !/\u0000|undefined/.test(mdP('`` ```a``` ``')));
+eq('markdown: bold text around code', mdP('**run `MF_A_B` now**'), '<strong>run <code>MF_A_B</code> now</strong>');
+ok('markdown: HTML in code is shown, not run', mdP('`<img src=x onerror=1>`').indexOf('<code>&lt;img src=x onerror=1&gt;</code>') !== -1);
+ok('markdown: a link in code is text and a script link around code stays blocked', !/<a /.test(mdP('`[x](https://example.test)` [y](javascript:`1`)')));
+eq('markdown: text that looks like the place of a code span is only text', mdP('<\u00000> `a`'), '<p>&lt;0&gt; <code>a</code>');
+eq('markdown: an empty table cell stays a cell', mdP('| A | B | |\n|---|---|---|\n| 1 | | 3 |\n| | 2 | |\n'),
+  '<table><thead><tr><th>A</th><th>B</th><th></th></tr></thead><tbody><tr><td>1</td><td></td><td>3</td></tr><tr><td></td><td>2</td><td></td></tr></tbody></table>');
 
 // =========================================================================
 // HAR ANALYZER — waterfall grouping, duplicate-call detection, body decoding (12.1)
@@ -4263,6 +4615,40 @@ eq('classify: GUID path segments collapse',
   global.harApiTemplate('/rest/x/v1/item/3f2504e0-4f89-11d3-9a0c-0305e82c3301'), '/rest/x/v1/item/{id}');
 eq('classify: non-id segments are left alone',
   global.harApiTemplate('/rest/orders/v1/orders'), '/rest/orders/v1/orders');
+
+// Newer clients send IDs instead of names. Shapes as built by the client itself:
+// 9.24 {action:retrieve, params:{queryId,…}}, 10.24 and 11 {action:runtimeOperation,
+// operationId, …} for both microflows and retrieves; only a retrieve has `options`.
+const harXasOp = body => harCls(harReq('https://app.example.com/xas/', 'POST', JSON.stringify(body)));
+const harQuery = harXasOp({ action: 'retrieve', params: { queryId: 'Qa1', params: {}, options: { amount: 20 } }, changes: {}, objects: [] });
+eq('classify: a retrieve with a queryId is named by it', harQuery.detail, 'queryId Qa1');
+eq('classify: ...is a read, and holds no XPath to open', [harQuery.read, harQuery.xpath].join(), 'true,false');
+const harRunFlow = harXasOp({ action: 'runtimeOperation', operationId: 'Op1', params: {}, validationGuids: [], changes: {}, objects: [] });
+eq('classify: a runtimeOperation is named by its operationId', harRunFlow.detail, 'operationId Op1');
+eq('classify: ...and without options it is not a read', harRunFlow.read, false);
+eq('classify: a runtimeOperation with options is a retrieve',
+  harXasOp({ action: 'runtimeOperation', operationId: 'Op2', params: {}, options: {}, changes: {}, objects: [] }).read, true);
+eq('classify: only a real XPath can be opened as one', harXas.xpath, true);
+eq('classify: a retrieve over an association is named by its path',
+  harXasOp({ action: 'retrieve_by_path', params: { id: '1', path: 'Sales.Order_Customer', entity: 'Sales.Order' } }).detail, 'Sales.Order_Customer');
+eq('classify: a commit counts the objects it sends',
+  harXasOp({ action: 'commit', params: { guids: ['1', '2'] }, changes: {}, objects: [] }).detail, '2 object(s)');
+
+// Duplicates are the same request, not requests that share a name.
+const harRuns = ops => global.harDetectDuplicates(ops.map((op, i) => Object.assign({ time: 5, startMs: i * 10 }, op)));
+const harFetch = (queryId, params, timing) => harXasOp({ action: 'retrieve', params: { queryId: queryId, params: params, options: {} }, profiledata: timing });
+eq('duplicates: four different queries in a row are not one repeated request',
+  harRuns(['Qa', 'Qb', 'Qc', 'Qd'].map(q => harFetch(q, {}))).length, 0);
+eq('duplicates: one query for four objects is not a repeated request',
+  harRuns(['1', '2', '3', '4'].map(g => harFetch('Qa', { CurrentObject: { guid: g } }))).length, 0);
+eq('duplicates: the same request twice is one, whatever its timing data',
+  harRuns([harFetch('Qa', {}, { t: 1 }), harFetch('Qa', {}, { t: 2 })])[0].count, 2);
+eq('duplicates: two records of one REST resource are not a repeated request',
+  harRuns(['1', '2'].map(id => harCls(harReq('https://app.example.com/rest/orders/v1/orders/' + id)))).length, 0);
+eq('duplicates: ...the same record twice is',
+  harRuns(['1', '1'].map(id => harCls(harReq('https://app.example.com/rest/orders/v1/orders/' + id)))).length, 1);
+eq('duplicates: calls whose body the capture does not hold are not called identical',
+  harRuns([1, 2].map(() => harCls(harReq('https://app.example.com/xas/', 'POST')))).length, 0);
 
 // harGroupByPage: buckets by pageref, preserving first-appearance order; falls back
 // to a single unlabeled group (title=null) when the HAR has no `pages` array.
@@ -4441,6 +4827,31 @@ const archDiagNoFocus = global.archBuildClassDiagram({
 }, { theme: 'dark', attrMode: 'all' });
 ok('class diagram: a focus naming an entity outside the drawing is ignored, not emitted', !/archFocus/.test(archDiagNoFocus));
 
+// Two modules can both have an Order: two classes, each with its own lines.
+const archTwins = {
+  entities: [
+    { name: 'Sales.Order', shortName: 'Order', module: 'Sales', table: 'sales$order', superName: null, attributes: [{ name: 'Total', type: 'Decimal' }] },
+    { name: 'Crm.Order', shortName: 'Order', module: 'Crm', table: 'crm$order', superName: null, attributes: [{ name: 'Subject', type: 'String(50)' }] },
+    { name: 'Crm.Sales_Order', shortName: 'Sales_Order', module: 'Crm', table: 'crm$sales_order', superName: 'Crm.Order', attributes: [] },
+    { name: 'Sales.Customer', shortName: 'Customer', module: 'Sales', table: 'sales$customer', superName: null, attributes: [] }
+  ],
+  associations: [
+    { one: 'Sales.Customer', many: 'Sales.Order', shortName: 'Order_Customer', cardinality: '1-*' },
+    { one: 'Sales.Customer', many: 'Crm.Order', shortName: 'CrmOrder_Customer', cardinality: '1-*' }
+  ]
+};
+const archTwinJson = global.archProjectEntities(archTwins, null);
+archTwinJson.focus = 'Crm.Order';
+const archTwinCode = global.archBuildClassDiagram(archTwinJson, { theme: 'dark', attrMode: 'all' });
+ok('class diagram: entities with one short name are two classes, shown with their module',
+  /class Sales_Order_\["Sales\.Order"\]:::mod_Sales \{\n {4}Decimal Total\n {2}\}/.test(archTwinCode) &&
+  /class Crm_Order\["Crm\.Order"\]:::mod_Crm \{\n {4}String 50 Subject\n {2}\}/.test(archTwinCode), archTwinCode);
+ok('class diagram: ...an id never lands on another entity that has it as its name', /class Sales_Order:::mod_Crm/.test(archTwinCode), archTwinCode);
+ok('class diagram: ...each association ends at its own class',
+  /Customer "1" --> "\*" Sales_Order_ : Order_Customer/.test(archTwinCode) && /Customer "1" --> "\*" Crm_Order : CrmOrder_Customer/.test(archTwinCode), archTwinCode);
+ok('class diagram: ...inheritance and focus too', /Crm_Order <\|-- Sales_Order\n/.test(archTwinCode) && /cssClass "Crm_Order" archFocus/.test(archTwinCode), archTwinCode);
+ok('class diagram: a name only one entity has stays short', /class Customer:::mod_Sales/.test(archTwinCode), archTwinCode);
+
 // =========================================================================
 // DOMAIN MODEL CANVAS — pure radial layout (arch-canvas.js)
 // =========================================================================
@@ -4534,6 +4945,9 @@ eq('layout: maxHops scopes a large model down to a neighborhood', acLayoutScoped
 ok('layout: ...dropping the 2-hop entity', !acLayoutScoped.nodes.some(function (n) { return n.id === 'eShop.OrderLine'; }));
 ok('layout: ...and the disconnected one', !acLayoutScoped.nodes.some(function (n) { return n.id === 'eShop.Unreachable'; }));
 eq('layout: maxHops also drops edges reaching outside the scoped set', acLayoutScoped.edges.length, 2);
+const acTwins = global.archLayoutRadial(archTwins, { focus: 'Sales.Customer', maxHops: 1 });
+eq('layout: two entities with one short name are shown with their module',
+  acTwins.nodes.map(function (n) { return n.shortName; }).sort().join(), 'Crm.Order,Customer,Sales.Order');
 
 const acAnchor = global.archEdgeAnchor({ x: 100, y: 100, w: 40, h: 20 }, 500, 110);
 eq('edge anchor: a target straight to the right leaves from the right edge', acAnchor.x, 140);
@@ -4631,6 +5045,73 @@ ok('xpath→oql: the entity is read without the leading //', /FROM Sales\.Order 
 ok('xpath→oql: a note about a condition on several lines stays a comment',
   global.xpathToOql('//Sales.Order[not(\n  A = 1\n)]').oql.split('\n').every(function (l) { return /^(-- |SELECT |WHERE )/.test(l); }));
 
+// Explain: the advice names the table of the node a Filter stands under.
+{
+  const qiExplain = plan => {
+    const els = { 'sql-explain-input': { value: plan }, 'sql-explain-result': { style: {}, innerHTML: '' } };
+    const keptDocument = global.document;
+    global.document = { getElementById: id => els[id] };
+    try { global.visualizeSqlExplain(); } finally { global.document = keptDocument; }
+    return els['sql-explain-result'].innerHTML;
+  };
+  const qiAdvice = html => Array.from(html.matchAll(/filtering on column <code>(.*?)<\/code> associated with table <strong>(.*?)<\/strong> during a <em>(.*?)<\/em>/g)).map(m => m.slice(1).join(' | '));
+
+  const bitmap = qiExplain([
+    'Hash Join  (cost=10.00..500.00 rows=10 width=64) (actual time=0.100..9.000 rows=5 loops=1)',
+    '  Hash Cond: (o.customer = c.id)',
+    '  ->  Seq Scan on "sales$customer" c  (cost=0.00..90.00 rows=10 width=16) (actual time=0.010..1.000 rows=10 loops=1)',
+    '  ->  Hash  (cost=80.00..80.00 rows=5 width=48) (actual time=4.000..4.000 rows=5 loops=1)',
+    '        ->  Bitmap Heap Scan on "sales$order" o  (cost=5.00..80.00 rows=5 width=48) (actual time=0.500..3.900 rows=5 loops=1)',
+    '              Recheck Cond: (customer = 7)',
+    '              Filter: ((o.status)::text = \'Open\'::text)',
+    '              Rows Removed by Filter: 95',
+    '              ->  Bitmap Index Scan on "idx_sales$order_customer"  (cost=0.00..5.00 rows=100 width=0) (actual time=0.300..0.300 rows=100 loops=1)',
+    '                    Index Cond: (customer = 7)'
+  ].join('\n'));
+  eq('explain: a filter under a Bitmap Heap Scan names its table and column', qiAdvice(bitmap).join('; '), 'status | sales$order | Bitmap Heap Scan');
+  ok('explain: ...and so does the share of discarded rows', /95% of rows were discarded by the Filter<\/strong> on <strong>sales\$order<\/strong>/.test(bitmap), bitmap);
+  ok('explain: a table read through a bitmap index is not reported as unindexed', /Seq Scan on <code>sales\$customer<\/code><\/strong>/.test(bitmap), bitmap);
+
+  const sortKey = qiExplain('Sort  (cost=1.00..2.00 rows=1 width=8)\n  Sort Key: a.name, (\'<img src=x onerror=alert(1)>\'::text)');
+  ok('explain: a sort key from the plan is shown as text', /&lt;img src=x/.test(sortKey) && sortKey.indexOf('<img') === -1, sortKey);
+
+  const others = qiExplain([
+    'Nested Loop  (cost=0.00..500.00 rows=10 width=64)',
+    '  Join Filter: (a.region = b.region)',
+    '  ->  Index Scan using idx_a on public."sales$region" a  (cost=0.00..8.00 rows=1 width=16)',
+    '        Index Cond: (id = 1)',
+    '        Filter: (NOT a.archived)',
+    '  ->  Subquery Scan on b  (cost=0.00..80.00 rows=5 width=48)',
+    '        Filter: (b.total > 5)',
+    '        ->  HashAggregate  (cost=0.00..70.00 rows=5 width=48)',
+    '              Filter: (count(*) > 3)',
+    '              ->  Seq Scan on "sales$line"  (cost=0.00..60.00 rows=5 width=48)'
+  ].join('\n'));
+  eq('explain: a join, a subquery or an aggregate filter is no table filter; the schema is not the table',
+    qiAdvice(others).join('; '), 'archived | sales$region | Index Scan');
+
+  // What Mendix logs under DataStorage_QueryPlan: the JSON form behind a prefix.
+  const qiJson = 'Query Plan: [3f2504e0-4f89-11d3-9a0c-0305e82c3301] ' + JSON.stringify([{
+    Plan: {
+      'Node Type': 'Sort', 'Startup Cost': 1, 'Total Cost': 90, 'Plan Rows': 5, 'Plan Width': 8, 'Sort Key': ['o.nr'],
+      Plans: [{
+        'Node Type': 'Bitmap Heap Scan', 'Relation Name': 'sales$order', Alias: 'o', 'Startup Cost': 1, 'Total Cost': 80, 'Plan Rows': 5, 'Plan Width': 8,
+        Filter: "(o.status = 'Open'::text)",
+        Plans: [{ 'Node Type': 'Bitmap Index Scan', 'Index Name': 'idx_sales$order_customer', 'Startup Cost': 0, 'Total Cost': 5, 'Plan Rows': 100, 'Plan Width': 0 }]
+      }]
+    }
+  }], null, 2);
+  eq('explain: a JSON plan gets the same advice', qiAdvice(qiExplain(qiJson)).join('; '), 'status | sales$order | Bitmap Heap Scan');
+  ok('explain: ...the sort included', /sorts data by <code>o\.nr<\/code>/.test(qiExplain(qiJson)));
+
+  ['SELECT o.nr FROM "sales$order" o WHERE o.status = 1 ORDER BY o.nr LIMIT 5', '[{"id": 1}]', 'EXPLAIN ANALYZE\nSELECT * FROM t WHERE (cost=5)'].forEach(text => {
+    const html = qiExplain(text);
+    ok('explain: not a plan, and called so: ' + text.slice(0, 20), /not a PostgreSQL execution plan/.test(html) && !/analyzed successfully|Glossary/.test(html), html);
+  });
+  ok('explain: a plan without costs is a plan', /performs a "Seq Scan"/.test(qiExplain('Seq Scan on orders\n  Filter: (id = 1)')));
+  ok('explain: a plan that reads no table is still a plan', /analyzed successfully/.test(qiExplain('Result  (cost=0.00..0.01 rows=1 width=4)')));
+}
+
 // =========================================================================
 // ODATA BUILDER — filter builder, expand paths, URL history (12.5)
 // =========================================================================
@@ -4642,6 +5123,18 @@ eq('filter value: decimal stays unquoted', global.odataFormatFilterValue('3.14')
 eq('filter value: boolean stays unquoted and lowercased', global.odataFormatFilterValue('TRUE'), 'true');
 eq('filter value: string gets single-quoted', global.odataFormatFilterValue('Alice'), "'Alice'");
 eq('filter value: embedded quote is doubled (OData string escape)', global.odataFormatFilterValue("O'Brien"), "'O''Brien'");
+// Mendix documentation, Supported OData Operations: in v4 dates and null are plain
+// values, an enumeration value carries the name of its type.
+eq('filter value: a date is not text', global.odataFormatFilterValue('2026-01-31'), '2026-01-31');
+eq('filter value: ...nor is a date with a time', global.odataFormatFilterValue('2026-01-31T10:00:00.000Z'), '2026-01-31T10:00:00.000Z');
+eq('filter value: ...or with an offset', global.odataFormatFilterValue('2026-01-31T10:00:00+02:00'), '2026-01-31T10:00:00+02:00');
+eq('filter value: null is not text', global.odataFormatFilterValue('null'), 'null');
+eq('filter value: an enumeration value keeps its type', global.odataFormatFilterValue("DefaultNamespace.Color'Red'"), "DefaultNamespace.Color'Red'");
+eq('filter value: quotes typed around a value make it text', global.odataFormatFilterValue("'42'"), "'42'");
+eq('filter value: a text that only starts like a date is text', global.odataFormatFilterValue('2026-01-31 draft'), "'2026-01-31 draft'");
+eq('filter builder: the text functions always get a text',
+  global.odataBuildFilterExpr([{ attr: 'Code', op: 'contains', value: '2026-01-31' }, { attr: 'Code', op: 'startswith', value: 'NULL' }]),
+  "contains(Code,'2026-01-31') and startswith(Code,'NULL')");
 
 const odFilterRows = [
   { attr: 'Name', op: 'eq', value: 'Alice' },
@@ -4667,6 +5160,12 @@ eq('parse URL round-trips through build again', global.odataBuildUrl(Object.assi
 
 const odNoParams = global.odataBuildUrl({ base: 'https://app.example.com/odata/Svc/v1', entity: '', filter: '', select: '', expand: '', orderby: '', top: '', skip: '', count: '', format: '' });
 eq('build URL: no entity/params falls back to base URL only', odNoParams, 'https://app.example.com/odata/Svc/v1');
+const odSlash = (base, entity) => global.odataBuildUrl({ base: base, entity: entity, filter: '', select: '', expand: '', orderby: '', top: '', skip: '', count: '', format: '' });
+eq('build URL: a base URL ending in a slash gives one slash', odSlash('https://app.example.com/odata/Svc/v1/', 'Customers'), 'https://app.example.com/odata/Svc/v1/Customers');
+eq('build URL: ...also when the entity starts with one', odSlash('https://app.example.com/odata/Svc/v1/', '/Customers'), 'https://app.example.com/odata/Svc/v1/Customers');
+eq('expand builder: a nested path is written the v4 way', global.odataBuildExpandExpr(['Cars', ' Address/City ', '']), 'Cars,Address($expand=City)');
+eq('expand builder: a property is named once per level', global.odataBuildExpandExpr(['Orders', 'Orders/Items/Product', 'Orders/Customer']), 'Orders($expand=Items($expand=Product),Customer)');
+eq('expand builder: v4 syntax typed by hand is kept', global.odataBuildExpandExpr(['Orders($expand=Items;$top=5)']), 'Orders($expand=Items;$top=5)');
 
 // =========================================================================
 // SAML / OIDC DEBUGGER — X.509 certificate parsing + clock-skew hint (12.6)
@@ -4737,6 +5236,24 @@ const miGcSummary = global.miSummarizeGc(miUnifiedParsed.events);
 eq('GC summary: 2 Young events counted', miGcSummary.Young.count, 2);
 eq('GC summary: max duration is the larger of the two Young pauses', miGcSummary.Young.maxMs, 15);
 
+// The histogram of JDK 9 and later: a module after the class name, and the text of Strings in "[B".
+{
+  const savedBytes = global.formatBytes, savedFmt = global.mtFmtInt;
+  global.formatBytes = n => Math.round(n / 1048576) + ' MB';
+  global.mtFmtInt = String;
+  const analyze = rows => withFakeDocument({ 'mi-input': ' num     #instances         #bytes  class name (module)\n' + rows.map((r, i) => '   ' + (i + 1) + ':       1000      ' + r[0] * 1048576 + '  ' + r[1]).join('\n') }, el => {
+    global.miAnalyze();
+    return el('mi-results').innerHTML.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+  });
+  const jdk21 = analyze([[300, '[B (java.base@21.0.2)'], [90, 'java.lang.String (java.base@21.0.2)']]);
+  ok('memory: the text of Strings is seen on JDK 9 and later', /Probability Medium/.test(jdk21) && /Byte arrays [^:]*Strings\) occupy 300 MB/.test(jdk21), jdk21);
+  ok('memory: String objects with a module name are recognised', /String objects, not counting their text, occupy 250 MB/.test(analyze([[250, 'java.lang.String (java.base@11.0.14.1)']])));
+  ok('memory: character arrays of JDK 8', /Probability Medium.*Character arrays [^:]* occupy 300 MB/.test(analyze([[300, '[C'], [10, '[B']])));
+  ok('memory: small arrays raise nothing', /Probability Low/.test(analyze([[20, '[B (java.base@21.0.2)']])));
+  ok('memory: large arrays do not lower a leak warning', /Probability High.*Leak Warning/.test(analyze([[300, '[B (java.base@21.0.2)'], [250, 'com.mendix.basis.objectmanagement.MendixObjectImpl']])));
+  global.formatBytes = savedBytes; global.mtFmtInt = savedFmt;
+}
+
 // =========================================================================
 // JVM HEALTH — thread dump comparison + group-by-lock (12.7)
 // =========================================================================
@@ -4792,6 +5309,25 @@ eq('locks: a chain that ends at a thread waiting for something else is no deadlo
 eq('locks: a thread that waits for a deadlocked one is a chain next to it', jvmLinks(jvmTh('X', 'a1') + jvmTh('A', 'a1', 'b2') + jvmTh('B', 'b2', 'a1')), 'B>A / X>B');
 eq('locks: the m2ee JSON dump', jvmLinks(JSON.stringify({ A: ['at a.B.c', '- waiting to lock <0xa1>', '- locked <0xb2>'], B: ['at a.B.d', '- waiting to lock <0xb2>', '- locked <0xa1>'] })), 'A>B / ');
 eq('locks: a dump without any', jvmLinks(jvmDumpAfter), ' / ');
+
+// A text without threads gets no verdict.
+{
+  const verdict = text => withFakeDocument({ 'thread-dump-input': text }, el => {
+    global.analyzeThreadDump();
+    const h = el('thread-dump-result').innerHTML;
+    return [/No threads found/, /looks healthy/, /deadlock\(s\)/].map(r => (r.test(h) ? 'y' : 'n')).join('') + (global.jvmReportSection() ? ' report' : '');
+  });
+  eq('no dump: plain text', verdict('Hello, this is an e-mail.'), 'ynn');
+  eq('no dump: a CSV file with quoted rows', verdict('"id","name"\n"1","Order"'), 'ynn');
+  eq('no dump: JSON of another kind', ['{"message":"boom"}', '{"ids":[1,2],"notes":["Save (draft) failed"]}', '{}'].map(verdict).join(), 'ynn,ynn,ynn');
+  eq('dump: jstack text without blocked threads', verdict('"main" #1 prio=5\n   java.lang.Thread.State: RUNNABLE\n        at a.B.c(B.java:1)\n'), 'nyn report');
+  eq('dump: the JSON of the runtime, frames without "at"', verdict('{"main":["java.base@21.0.2/java.lang.Thread.sleep(Native Method)","com.example.Job.run(Job.java:12)"],"Signal Dispatcher":[]}'), 'nyn report');
+  eq('dump: a deadlock the JVM reports is never healthy, also with no BLOCKED thread',
+    verdict('"A" #1\n   java.lang.Thread.State: WAITING (parking)\n        at a.B.c(B.java:1)\n\nFound 1 deadlock.\n'), 'nny report');
+  const compare = (a, b) => withFakeDocument({ 'thread-dump-input': a, 'thread-dump-compare-input': b }, el => { global.jvmCompareDumpsClick(); return el('thread-dump-compare-result').innerHTML; });
+  ok('no dump: nothing to compare', /nothing to compare/.test(compare('abc', 'def')) && /nothing to compare/.test(compare(jvmDumpBefore, 'def')));
+  ok('dump: two equal dumps still report no changes', /No thread state changes/.test(compare(jvmDumpBefore, jvmDumpBefore)));
+}
 
 const jvmChanges = global.jvmCompareDumps(jvmDumpBefore, jvmDumpAfter);
 const jvmChangeByName = {};
@@ -5282,6 +5818,78 @@ eq('swagger2: the body parameter becomes the sample', JSON.parse(req2.sample).ac
 eq('swagger2: definitions are resolved', typeof JSON.parse(req2.sample).name, 'string');
 eq('swagger2: Content-Type comes from consumes', req2.headers['Content-Type'], 'application/json');
 
+// References to parameters, request bodies and paths, OpenAPI 3.1 type lists.
+{
+  const doc = {
+    openapi: '3.1.0', info: { title: 'T' }, servers: [{ url: 'https://api.example.test' }],
+    paths: {
+      '/items/{id}': {
+        parameters: [{ $ref: '#/components/parameters/Id' }],
+        post: {
+          parameters: [{ $ref: '#/components/parameters/Since' }, { $ref: '#/components/parameters/Tenant' }, { $ref: '#/components/parameters/Gone' }],
+          requestBody: { $ref: '#/components/requestBodies/Item' }
+        }
+      },
+      '/alias': { $ref: '#/components/pathItems/Alias' },
+      '/lost': { $ref: 'other.json#/paths/lost' }
+    },
+    components: {
+      parameters: {
+        Id: { name: 'id', in: 'path', required: true, schema: { type: ['integer', 'null'] } },
+        Since: { name: 'since', in: 'query', required: true, schema: { type: 'string', format: 'date-time' } },
+        Tenant: { name: 'X-Tenant', in: 'header', schema: { type: 'string', example: 'north' } }
+      },
+      requestBodies: { Item: { content: { 'application/json': { schema: { $ref: '#/components/schemas/My%20Item' } } } } },
+      pathItems: { Alias: { get: { summary: 'Alias' } } },
+      schemas: {
+        'My Item': {
+          type: ['object', 'null'],
+          properties: {
+            count: { type: ['integer', 'null'] }, ratio: { type: ['null', 'number'] }, on: { type: ['boolean', 'null'] },
+            state: { allOf: [{ $ref: '#/components/schemas/State' }] },
+            owner: { anyOf: [{ type: 'null' }, { type: 'integer' }] },
+            extra: { $ref: '#/components/schemas/Nowhere' }
+          }
+        },
+        State: { type: ['string', 'null'], enum: ['CLOSED', 'OPEN', null] }
+      }
+    }
+  };
+  const parsed = global.ploParseSpec(doc, '');
+  const post = global.ploOperationRequest(parsed, parsed.operations[0]);
+  eq('openapi: a $ref parameter reaches the URL', post.url, 'https://api.example.test/items/{id}?since={since}');
+  eq('openapi: a $ref header parameter reaches the headers', post.headers['X-Tenant'], 'north');
+  eq('openapi: a $ref path parameter keeps its type', post.paramFamilies.id, 'number');
+  eq('openapi: a $ref request body and 3.1 type lists build a typed sample', post.sample && JSON.stringify(JSON.parse(post.sample)),
+    '{"count":1,"ratio":1.5,"on":true,"state":"CLOSED","owner":1,"extra":null}');
+  eq('openapi: a 3.1 type list keeps the family for the Message Factory', (post.bodyHints.count || {}).family, 'number');
+  eq('openapi: null is not offered as an enum value', ((post.bodyHints.state || {}).enumValues || []).join(','), 'CLOSED,OPEN');
+  const notes = post.notes.join(' ');
+  ok('openapi: references that lead nowhere are named', notes.indexOf('#/components/parameters/Gone') !== -1 && notes.indexOf('#/components/schemas/Nowhere') !== -1, notes);
+  ok('openapi: a $ref path becomes an operation', parsed.operations.some(o => o.method === 'GET' && o.path === '/alias'));
+  eq('openapi: a $ref path into another document is named', (parsed.missing || []).join(), 'other.json#/paths/lost');
+  const since = global.plmAnalyze(post.sample, post.url, { url: post.paramFamilies, body: post.bodyHints });
+  const url = global.plmRender(global.plmCompile({ kind: 'json', source: post.sample, fields: since.fields, seed: 1, urlTemplate: post.url }), 0).url;
+  ok('openapi: a date-time query parameter is sent as an ISO date-time', /since=\d{4}-\d\d-\d\dT\d\d%3A\d\d%3A\d\dZ$/.test(url), url);
+}
+
+// Thirty schemas that all refer to each other: 13 s and 136 MB before the limit.
+{
+  const schemas = {};
+  const names = Array.from({ length: 30 }, (_, i) => 'S' + i);
+  names.forEach(n => {
+    schemas[n] = { type: 'object', properties: { id: { type: 'integer' }, many: { type: 'array', items: { $ref: '#/components/schemas/S0' } } } };
+    names.forEach(m => { schemas[n].properties[m] = { $ref: '#/components/schemas/' + m }; });
+  });
+  const web = global.ploParseSpec({ openapi: '3.0.1', paths: { '/x': { post: { requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/S0' } } } } } } }, components: { schemas } }, '');
+  const t0 = Date.now();
+  const req = global.ploOperationRequest(web, web.operations[0]);
+  const ms = Date.now() - t0;
+  ok('openapi: mutually recursive schemas finish quickly with a small sample', ms < 2000 && req.sample.length < 200000, ms + ' ms, ' + req.sample.length + ' characters');
+  eq('openapi: ...every top-level field is still there, down to the last', JSON.parse(req.sample).S29.id, 1);
+  ok('openapi: ...and the import says the sample was cut', /deeper than one sample/.test(req.notes.join(' ')), req.notes.join(' '));
+}
+
 // Failure modes: say what is wrong, in terms the user can act on.
 ok('yaml input is named as yaml, not "invalid json"',
   /YAML/.test(global.ploParseSpec('openapi: 3.0.0\npaths: {}\n', '').error), global.ploParseSpec('openapi: 3.0.0\n', '').error);
@@ -5428,6 +6036,50 @@ const ampFields = JSON.parse(JSON.stringify(aXml.fields));
 plmSetGen(ampFields, '/soap:Envelope/soap:Body/Order/Customer/City', 'Constant', { value: 'Ben & <Jerry>' });
 const ampOut = global.plmRender(global.plmCompile({ kind: 'xml', source: PLM_XML, fields: ampFields, seed: 1 }), 0).body;
 ok('xml: generated markup is escaped, not injected', ampOut.indexOf('Ben &amp; &lt;Jerry&gt;') !== -1);
+
+// A kept value is sent as written, whatever JSON.parse or an escape would make of it.
+{
+  const keepAll = (source) => {
+    const a = global.plmAnalyze(source, '');
+    return global.plmRender(global.plmCompile({ kind: a.kind, source: source, fields: plmAllConstant(a.fields), seed: 1 }), 0).body;
+  };
+  const keepJson = '{"id":17732923532771331,"price":1.10,"big":1e400,"text":"a\\/b \\u0142","10":1,"2":[null,true,-0],"e":{},"l":[]}';
+  eq('keep: JSON numbers, escapes and key order come out as written', keepAll(keepJson), keepJson);
+  eq('keep: the layout of the JSON sample is not sent', keepAll('{\n  "a": "x, y: {z}",\n  "b": [ 1, 2 ]\n}'), '{"a":"x, y: {z}","b":[1,2]}');
+  const keepXml = '<a t="1 &lt; 2 &#x142;" q=\'say "hi"\'><b>Ben &amp; Jerry</b><c>5 > 4</c></a>';
+  eq('keep: XML entities come out as written', keepAll(keepXml), keepXml);
+  eq('keep: the table shows a long id with all its digits', String(global.plmAnalyze('{"id":17732923532771331}', '').fields[0].sample), '17732923532771331');
+
+  const mixed = global.plmAnalyze('{"id":17732923532771331,"note":"x"}', '');
+  mixed.fields[0].constant = true;
+  const out = global.plmRender(global.plmCompile({ kind: 'json', source: '{"id":17732923532771331,"note":"x"}', fields: mixed.fields, seed: 1 }), 0).body;
+  ok('keep: a kept id stays exact next to a generated field', out.indexOf('{"id":17732923532771331,"note":"') === 0 && out.indexOf('"x"') === -1, out);
+
+  const same = global.plmAnalyze('<a><b>Ben &amp; Jerry</b></a>', '');
+  plmSetGen(same.fields, '/a/b', global.PLM_SAME_AS, { ref: '' });
+  eq('same as: with no field picked the sample is sent as written',
+    global.plmRender(global.plmCompile({ kind: 'xml', source: '<a><b>Ben &amp; Jerry</b></a>', fields: same.fields, seed: 1 }), 0).body, '<a><b>Ben &amp; Jerry</b></a>');
+}
+
+// A generated date has the form of the date in the sample.
+{
+  const dates = [
+    ['2025-01-30', /^\d{4}-\d\d-\d\d$/],
+    ['2025-01-30T10:15:00Z', /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/],
+    ['2025-01-30T10:15:00.123+02:00', /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+02:00$/],
+    ['2025-01-30T10:15', /^\d{4}-\d\d-\d\dT\d\d:\d\d$/],
+    ['2025-01-30 10:15:00', /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/]
+  ];
+  dates.forEach(([sample, form]) => {
+    const source = JSON.stringify({ at: sample });
+    const a = global.plmAnalyze(source, '');
+    const v = JSON.parse(global.plmRender(global.plmCompile({ kind: 'json', source: source, fields: a.fields, seed: 4 }), 0).body).at;
+    ok('date: a generated value keeps the form of ' + sample, a.fields[0].gen === 'Date' && form.test(v) && v !== sample && !isNaN(Date.parse(v)), v);
+  });
+  const x = global.plmAnalyze('<o day="2025-01-30"/>', '');
+  const xv = global.plmRender(global.plmCompile({ kind: 'xml', source: '<o day="2025-01-30"/>', fields: x.fields, seed: 4 }), 0).body;
+  ok('date: the same in XML', /^<o day="\d{4}-\d\d-\d\d"\/>$/.test(xv), xv);
+}
 
 // ── URL templating ──────────────────────────────────────────────────────────
 const aUrl = global.plmAnalyze('', '/rest/orders/{orderId}?since={fromDate}');
@@ -7392,6 +8044,34 @@ async function runPerfAbortedBodyTests() {
   await new Promise(r => setTimeout(r, 400));
   eq('perf: a run of requests that fail at once can be stopped', perfSession.getStats(blocked.sessionId).session.running, false);
 
+  // The browser engine, with a page and a target that exist only here: 50 requests
+  // of 100 ms, one of them 5 s, started 600 s after the page was opened.
+  const saved = { document: global.document, fetch: global.fetch, performance: global.performance, Chart: global.Chart };
+  const els = {};
+  let now = 600000, tileUpdates = 0, sent = 0;
+  const el = (id) => els[id] || (els[id] = { value: '', style: {}, dataset: {}, classList: { remove: () => {} } });
+  Object.assign(el('pl-url'), { value: 'http://localhost/x' });
+  Object.assign(el('pl-method'), { value: 'GET' });
+  Object.assign(el('pl-count'), { value: '50' });
+  Object.assign(el('pl-concurrency'), { value: '1' });
+  Object.assign(el('pl-engine'), { value: 'browser' });
+  Object.defineProperty(el('pl-stats-req'), 'innerText', { set: () => { tileUpdates++; } });
+  const charts = [];
+  const setGlobal = (k, v) => Object.defineProperty(global, k, { value: v, configurable: true, writable: true });
+  setGlobal('document', { getElementById: el, documentElement: { getAttribute: () => 'dark' } });
+  setGlobal('performance', { now: () => now });
+  setGlobal('Chart', class { constructor(ctx, cfg) { this.data = cfg.data; charts.push(this); } update() {} destroy() {} });
+  setGlobal('fetch', () => { now += ++sent === 20 ? 5000 : 100; return Promise.resolve({ status: 200 }); });
+  global.plStart();
+  for (let i = 0; i < 100 && el('pl-status').innerText !== 'Completed.'; i++) await new Promise(r => setTimeout(r, 20));
+  Object.keys(saved).forEach(k => setGlobal(k, saved[k]));
+  eq('perf: p99 of 50 requests shows the one that took 5 s', el('pl-stats-p99').innerText, '5000.0 ms');
+  eq('perf: p50 stays the median', el('pl-stats-p50').innerText, '100.0 ms');
+  const points = charts.length ? charts[0].data.datasets[0].data : [];
+  eq('perf: the timeline starts at 0 s', points.length && points[0].x, 0);
+  eq('perf: ...and ends with the last request', points.length && points[points.length - 1].x, 9.8);
+  ok('perf: the live view is not rebuilt for every response', tileUpdates < 10, tileUpdates + ' updates');
+
   // `mx show-version` ends at once, and its output file closes before it does.
   const outFile = path.join(require('os').tmpdir(), 'mxdev-mxrun-' + process.pid + '.txt');
   const run = await Promise.race([
@@ -7586,7 +8266,7 @@ eq('nginx: Android, iPhone and Googlebot are what they say', [
 ].map(global.nginxGetOS).join(', '), 'Android, iOS, Bot/Crawler, Linux, Mac OS');
 
 // ── Summary ─────────────────────────────────────────────────────────────────
-runXlsxAsyncTests().then(runApiEconAsyncTests).then(runNginxAsyncTests).then(runAnonTests).then(runPerfAbortedBodyTests).then(runPrometheusParserTests).then(runServiceWorkerTests).then(function () {
+runXlsxAsyncTests().then(runApiEconAsyncTests).then(runNginxAsyncTests).then(runAnonTests).then(runPerfAbortedBodyTests).then(runPrometheusParserTests).then(runServiceWorkerTests).then(runSeedSchemaTests).then(function () {
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed === 0 ? 0 : 1);
 }, function (err) {

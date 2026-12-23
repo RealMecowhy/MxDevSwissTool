@@ -58,6 +58,16 @@ function harApiTemplate(path) {
   }).join('/');
 }
 
+// The whole request as one comparable text, or null when the capture does not hold
+// it. profiledata (timings of earlier calls) and asyncid differ on every call.
+function harRequestKey(entry, isXas) {
+  const body = entry.request.postData && entry.request.postData.text;
+  if (!body && isXas) return null;
+  let text = body || '';
+  try { text = JSON.stringify(JSON.parse(text), (k, v) => k === 'profiledata' || k === 'asyncid' ? undefined : v); } catch (e) { /* compared as it is */ }
+  return entry.request.method + ' ' + entry.request.url + ' ' + text;
+}
+
 // Decodes a single HAR entry into a Mendix operation, or null if it is not one.
 // Three protocols count as Mendix traffic:
 //   /xas/    — the client protocol, operation is inside the JSON body
@@ -75,33 +85,46 @@ function harClassify(entry) {
   if (!isXas) {
     const method = String(entry.request.method || 'GET').toUpperCase();
     if (path.indexOf('/rest/') !== -1) {
-      return { action: 'REST ' + method, detail: harApiTemplate(path), read: method === 'GET' };
+      return { action: 'REST ' + method, detail: harApiTemplate(path), read: method === 'GET', request: harRequestKey(entry) };
     }
     if (path.indexOf('/odata/') !== -1) {
-      return { action: 'OData ' + method, detail: harApiTemplate(path), read: method === 'GET' };
+      return { action: 'OData ' + method, detail: harApiTemplate(path), read: method === 'GET', request: harRequestKey(entry) };
     }
     return null;
   }
 
   let action = 'xas';
   let detail = '';
+  let read = false;
+  let xpath = false;
   const body = entry.request.postData && entry.request.postData.text;
   if (body) {
     try {
       const json = JSON.parse(body);
       action = json.action || json.operation || 'xas';
       const p = json.params || json.parameters || json;
-      if (/executeaction|execute/i.test(action)) {
+      read = /retrieve/i.test(action);
+      // Newer clients send IDs from the deployed model instead of names: a retrieve
+      // with a queryId (seen in 9.24), or a runtimeOperation for both microflows and
+      // retrieves (10.24, 11). Only a retrieve carries options (paging, sorting).
+      if (json.operationId) {
+        detail = 'operationId ' + json.operationId;
+        read = json.options !== undefined;
+      } else if (p.queryId) {
+        detail = 'queryId ' + p.queryId;
+      } else if (/executeaction|execute/i.test(action)) {
         detail = p.actionname || p.action || p.microflow || '';
       } else if (/retrieve/i.test(action)) {
         detail = p.xpath || (p.schema && p.schema.id) || (p.query && p.query.xpath) || '';
-      } else if (/change|commit/i.test(action)) {
-        const objs = p.objects || p.changes;
+        xpath = !!detail;
+        if (!detail) detail = p.path || '';
+      } else if (/change|commit|delete|rollback/i.test(action)) {
+        const objs = p.guids || p.objects || p.changes;
         if (Array.isArray(objs)) detail = objs.length + ' object(s)';
       }
     } catch (e) { /* non-JSON body → group as generic xas */ }
   }
-  return { action: action, detail: detail, read: /retrieve/i.test(action) };
+  return { action: action, detail: detail, read: read, xpath: xpath, request: harRequestKey(entry, true) };
 }
 
 function harBytes(entry) {
@@ -118,7 +141,7 @@ function harFormatBytes(b) {
   return (b / (1024 * 1024)).toFixed(2) + ' MB';
 }
 
-// Flags runs of 2+ back-to-back identical XAS calls (same action+detail, strictly
+// Flags runs of 2+ back-to-back identical calls (the same request, strictly
 // adjacent in the chronological xasList — not just "same group somewhere in the
 // capture", which is what the N+1 detector above already covers). This catches the
 // narrower "widget fired the same call twice in a row" symptom that N+1's count>=5
@@ -126,9 +149,10 @@ function harFormatBytes(b) {
 function harDetectDuplicates(xasList) {
   const runs = [];
   let i = 0;
+  const same = (a, b) => a.action === b.action && a.detail === b.detail && a.request === b.request && a.request !== null;
   while (i < xasList.length) {
     let j = i;
-    while (j + 1 < xasList.length && xasList[j + 1].action === xasList[i].action && xasList[j + 1].detail === xasList[i].detail) j++;
+    while (j + 1 < xasList.length && same(xasList[i], xasList[j + 1])) j++;
     const count = j - i + 1;
     if (count >= 2) {
       let wastedMs = 0;
@@ -209,7 +233,7 @@ function harAnalyze(har) {
 
     const key = op.action + '||' + op.detail;
     if (!groups.has(key)) {
-      groups.set(key, { action: op.action, detail: op.detail, read: op.read, count: 0, total: 0, max: 0, bytes: 0 });
+      groups.set(key, { action: op.action, detail: op.detail, read: op.read, xpath: op.xpath, count: 0, total: 0, max: 0, bytes: 0 });
     }
     const g = groups.get(key);
     g.count++;
@@ -221,6 +245,7 @@ function harAnalyze(har) {
       started: entry.startedDateTime,
       action: op.action,
       detail: op.detail,
+      request: op.request,
       time: t,
       bytes: bytes,
       status: entry.response ? entry.response.status : '',
@@ -296,9 +321,8 @@ function harRender(d) {
     tbody.innerHTML = '<tr><td colspan="6" style="padding:16px;text-align:center;color:var(--text-muted)">No Mendix calls found in this HAR. This tool recognises the client protocol (<code>/xas/</code>) plus published <code>/rest/</code> and <code>/odata/</code> services — a capture holding only static files, or one recorded before the app loaded, has none of them.</td></tr>';
   } else {
     tbody.innerHTML = d.groupArr.map(g => {
-      const isRetrieve = /retrieve/i.test(g.action) && g.detail;
       const detailCell = g.detail
-        ? `<span style="font-family:var(--font-mono);font-size:0.78rem">${window.escHtml(g.detail.substring(0, 90))}${g.detail.length > 90 ? '…' : ''}</span>${isRetrieve ? ` <button class="btn btn-ghost btn-sm" style="padding:0 4px" title="Preview the full XPath query (copy it or open it in the XPath Formatter)" onclick="harShowXpath(this)" data-xpath="${window.escHtml(g.detail)}">XPath</button>` : ''}`
+        ? `<span style="font-family:var(--font-mono);font-size:0.78rem">${window.escHtml(g.detail.substring(0, 90))}${g.detail.length > 90 ? '…' : ''}</span>${g.xpath ? ` <button class="btn btn-ghost btn-sm" style="padding:0 4px" title="Preview the full XPath query (copy it or open it in the XPath Formatter)" onclick="harShowXpath(this)" data-xpath="${window.escHtml(g.detail)}">XPath</button>` : ''}`
         : '<span style="color:var(--text-muted)">—</span>';
       return `<tr style="border-top:1px solid var(--border)">
         <td style="padding:6px 10px;font-family:var(--font-mono);color:var(--accent)">${window.escHtml(g.action)}</td>

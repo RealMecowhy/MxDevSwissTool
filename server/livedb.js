@@ -301,6 +301,13 @@ function indexKey(ix) {
   return resolved;
 }
 
+// Per key column: what besides its name decides which queries the index can serve.
+function indexColumnTraits(ix) {
+  const split = function (v) { return String(v == null ? '' : v).split(/\s+/).filter(Boolean); };
+  const opclasses = split(ix.opclasses), collations = split(ix.collations), options = split(ix.options);
+  return function (i) { return [opclasses[i], collations[i], options[i]].join('|'); };
+}
+
 function fmtBytes(b) {
   b = num(b);
   if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
@@ -354,7 +361,9 @@ function isPlatformTable(table) {
 }
 
 // Structural pass: duplicate (identical key columns) and redundant (key columns
-// are a leading prefix of another index on the same table) indexes.
+// are a leading prefix of another index on the same table) indexes. The columns
+// must also agree on sort direction, operator class and collation: `(a, b)` cannot
+// serve ORDER BY a, b DESC, and a varchar_pattern_ops index is there for LIKE.
 function findRedundantIndexes(indexes, opts) {
   const o = Object.assign({}, IDX_DEFAULTS, opts || {});
   const findings = [];
@@ -370,25 +379,31 @@ function findRedundantIndexes(indexes, opts) {
       for (let j = 0; j < list.length; j++) {
         if (i === j) continue;
         const a = list[i], b = list[j];
+        // An index that enforces a constraint is never redundant, even when a
+        // wider index covers the same leading columns.
+        if (a.isUnique || a.isPrimary || a.isExclusion) continue;
+        // An invalid index serves no query, so it cannot replace another one.
+        if (b.isValid === false) continue;
         const ka = indexKey(a), kb = indexKey(b);
         if (!ka || !kb) continue;
         // Different access methods (btree vs gin) serve different operators.
         if ((a.am || 'btree') !== (b.am || 'btree')) continue;
         // Partial indexes with different predicates cover different rows.
         if ((a.predicate || '') !== (b.predicate || '')) continue;
+        // INCLUDE columns are there for index-only scans the other index may not serve.
+        if (num(a.allAtts) > ka.length || num(b.allAtts) > kb.length) continue;
         if (ka.length > kb.length) continue;
 
-        const isPrefix = ka.every(function (c, idx) { return c === kb[idx]; });
+        const ta = indexColumnTraits(a), tb = indexColumnTraits(b);
+        const isPrefix = ka.every(function (c, idx) { return c === kb[idx] && ta(idx) === tb(idx); });
         if (!isPrefix) continue;
 
         const identical = ka.length === kb.length;
-        // On an identical pair only report once (the second-listed one).
-        if (identical && i > j) continue;
-        // A unique/primary index enforces a constraint — it is never redundant,
-        // even when a wider index covers the same leading columns.
-        if (a.isUnique || a.isPrimary) continue;
-        // A wider *unique* index does not make the narrow one redundant for
-        // lookups only if the narrow one is unique too — handled above.
+        // The leading-prefix rule is a property of btree.
+        if (!identical && (a.am || 'btree') !== 'btree') continue;
+        // Of two indexes that could both go, name only one. When the other one
+        // enforces a constraint, this one is the duplicate whatever the order.
+        if (identical && i > j && !(b.isUnique || b.isPrimary || b.isExclusion)) continue;
 
         findings.push({
           kind: identical ? 'duplicate-index' : 'redundant-index',
@@ -400,7 +415,7 @@ function findRedundantIndexes(indexes, opts) {
             'Duplicate index: ' + a.name + ' and ' + b.name + ' index the same columns' :
             'Redundant index: ' + a.name + ' is a leading prefix of ' + b.name,
           detail: identical ?
-            'Both indexes cover (' + ka.join(', ') + ') with the same method and predicate. PostgreSQL can only use one of them; the other costs write throughput and ' + fmtBytes(a.indexBytes) + ' of storage.' :
+            'Both indexes cover (' + ka.join(', ') + ') with the same method, sort order, operator class and predicate. PostgreSQL can only use one of them; the other costs write throughput and ' + fmtBytes(a.indexBytes) + ' of storage.' :
             '(' + ka.join(', ') + ') is the leading prefix of (' + kb.join(', ') + '). PostgreSQL can answer any lookup on ' + a.name + ' using ' + b.name + ', so the narrower index earns its ' + fmtBytes(a.indexBytes) + ' only if its smaller size measurably helps.',
           evidence: [
             a.name + ' → (' + ka.join(', ') + '), ' + fmtBytes(a.indexBytes) + ', ' + num(a.idxScan) + ' scans',
@@ -575,8 +590,9 @@ function indexSql(serverVersionNum) {
            s.idx_scan::bigint AS idx_scan,
            pg_relation_size(s.indexrelid) AS index_bytes,
            pg_relation_size(s.relid) AS table_bytes,
-           i.indisunique, i.indisprimary, i.indisvalid,
-           ${keyAtts} AS key_atts,
+           i.indisunique, i.indisprimary, i.indisexclusion, i.indisvalid,
+           ${keyAtts} AS key_atts, i.indnatts AS all_atts,
+           i.indclass::text AS opclasses, i.indcollation::text AS collations, i.indoption::text AS options,
            am.amname,
            pg_get_indexdef(i.indexrelid) AS indexdef,
            pg_get_expr(i.indpred, i.indrelid) AS predicate,
@@ -652,8 +668,10 @@ async function runIndexAdvisor(Client, dbConfig, opts) {
         indexBytes: Number(r.index_bytes) || 0,
         tableBytes: Number(r.table_bytes) || 0,
         isUnique: r.indisunique === true, isPrimary: r.indisprimary === true,
+        isExclusion: r.indisexclusion === true,
         isValid: r.indisvalid !== false,
-        keyAtts: Number(r.key_atts) || 0,
+        keyAtts: Number(r.key_atts) || 0, allAtts: Number(r.all_atts) || 0,
+        opclasses: r.opclasses || '', collations: r.collations || '', options: r.options || '',
         am: r.amname, indexdef: r.indexdef,
         predicate: r.predicate || '',
         keyColumns: r.key_columns || ''
@@ -1000,9 +1018,9 @@ async function runDomainModel(Client, dbConfig, opts) {
 // The relational seed feature builds a downloadable INSERT script; the Bridge
 // never writes. This read-only helper hands the browser the one thing the
 // Mendix metadata does NOT carry: the physical column contract from
-// information_schema (nullability, defaults, exact length/scale), plus a start
-// id (MAX(id)+1 over the requested tables) and, for "link to existing", a bounded
-// sample of real parent ids. Everything runs in the same READ ONLY transaction
+// information_schema (nullability, defaults, exact length/scale), plus what the
+// ids of each table are built from (entity number, sequence, highest id in use)
+// and, for "link to existing", a bounded sample of real parent ids. Everything runs in the same READ ONLY transaction
 // as every other Live DB helper.
 
 // A table name here is used as a quoted identifier, so it must be a plain Mendix
@@ -1052,22 +1070,40 @@ async function runSeedSchema(Client, dbConfig, opts) {
       if (String(r.column_name).toLowerCase() === 'id') hasId[r.table_name] = true;
     });
 
-    // Start id: MAX(id)+1 over the requested tables that actually have an id.
-    // Mendix ids are one global space, so a single counter from here up never
-    // collides with existing rows in any table we insert into.
+    // What a new id of each table is built from. The upper 16 bits of a Mendix id
+    // are the entity's short_id, the rest comes from that entity's own sequence;
+    // the runtime keeps both in mendixsystem$entityidentifier.
     //
-    // BigInt, and returned as a STRING, is load-bearing. A Mendix id is a 64-bit
-    // bigint that in a mature app runs past 2^53, where a JS float stops being
-    // exact: Number(id) + 1 silently returns the SAME value, so every generated
-    // row gets an identical id and the INSERT dies on a unique violation from the
-    // second row on. pg already hands int8 back as a string to avoid this — the
-    // damage was converting it to a float here.
-    let startId = 1n;
+    // BigInt, and returned as STRINGS, is load-bearing. A Mendix id is a 64-bit
+    // bigint past 2^53, where a JS float stops being exact and consecutive ids
+    // collapse to one value. pg hands int8 back as a string to avoid this.
+    const entityIds = {};
+    const idTable = await client.query(
+      `SELECT COUNT(*)::int AS n FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'mendixsystem$entityidentifier'
+          AND column_name IN ('id', 'short_id', 'object_sequence')`);
+    if (Number(idTable.rows[0].n) === 3) {
+      const idRes = await client.query(
+        `SELECT e.table_name, i.short_id, i.object_sequence
+           FROM "mendixsystem$entity" e JOIN "mendixsystem$entityidentifier" i ON i.id = e.id
+          WHERE e.table_name = ANY($1)`, [tables]);
+      idRes.rows.forEach(function (r) { if (Number(r.short_id) > 0) entityIds[r.table_name] = r; });
+    }
+
+    // maxId looks only at the entity's own ids: a generalisation's table also
+    // holds the rows of its specialisations, under their short_id.
+    const ids = {};
     for (const t of tables) {
       if (!hasId[t]) continue;
-      const m = await client.query('SELECT COALESCE(MAX(id), 0) AS m FROM ' + quoteIdent(t));
-      const v = BigInt(String(m.rows[0].m)) + 1n;
-      if (v > startId) startId = v;
+      const own = entityIds[t];
+      const range = own ? [String(BigInt(own.short_id) << 48n), String((BigInt(own.short_id) + 1n) << 48n)] : [];
+      const m = await client.query('SELECT MAX(id) AS m FROM ' + quoteIdent(t) +
+        (own ? ' WHERE id >= $1::bigint AND id < $2::bigint' : ''), range);
+      ids[t] = {
+        shortId: own ? String(own.short_id) : null,
+        objectSequence: own && own.object_sequence != null ? String(own.object_sequence) : null,
+        maxId: m.rows[0].m == null ? null : String(m.rows[0].m)
+      };
     }
 
     // Bounded sample of existing parent ids for "link to existing". Kept as
@@ -1093,7 +1129,7 @@ async function runSeedSchema(Client, dbConfig, opts) {
     const uniqueColumns = uniqRes.rows.map(function (r) { return r.tbl + '|' + r.col; });
 
     await client.query('ROLLBACK');
-    return { columns: columns, startId: String(startId), existingIds: existingIds, uniqueColumns: uniqueColumns };
+    return { columns: columns, ids: ids, existingIds: existingIds, uniqueColumns: uniqueColumns };
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     return { error: true, message: e.message };

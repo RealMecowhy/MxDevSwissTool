@@ -148,11 +148,18 @@ function miAnalyze() {
       }
     }
     
-    // Check for massive strings
-    const strings = parsedClasses.find(c => c.className === 'java.lang.String' || c.className === '[C');
+    // Check for massive strings. From JDK 9 on jmap adds the module, "[B (java.base@21.0.2)",
+    // and a String keeps its text in a byte array.
+    const stringNames = {
+      '[B': 'Byte arrays (file contents, buffers and, from JDK 9 on, the text of Strings)',
+      '[C': 'Character arrays (up to JDK 8 the text of Strings)',
+      'java.lang.String': 'String objects, not counting their text,'
+    };
+    const nameOf = c => stringNames[c.className.replace(/ \([^()]*\)$/, '')];
+    const strings = parsedClasses.find(nameOf);
     if (strings && strings.bytes > 200 * 1024 * 1024) {
-      leakProbability = 'Medium';
-      warningMessage = warningMessage || `<strong>High Memory:</strong> String character arrays occupy ${formatBytes(strings.bytes)}. Look for large file exports or huge REST response payloads stored in memory.`;
+      if (leakProbability === 'Low') leakProbability = 'Medium';
+      warningMessage = warningMessage || `<strong>High Memory:</strong> ${nameOf(strings)} occupy ${formatBytes(strings.bytes)}. Look for large file exports or huge REST response payloads stored in memory.`;
     }
   } else {
     out.innerHTML = `<div class="notice notice-warning">

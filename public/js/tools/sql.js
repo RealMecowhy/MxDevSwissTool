@@ -40,9 +40,7 @@ function prettifySQL(sql) {
 }
 
 // "Analyze in Query Intelligence" (7.6): the QI Explain tab expects a real
-// EXPLAIN plan, not a bare query (visualizeSqlExplain would just report
-// "analyzed successfully" on a query with no plan keywords in it — a false
-// success), so this never fakes a plan. It copies a ready-to-run
+// EXPLAIN plan and refuses a bare query, so this never fakes a plan. It copies a ready-to-run
 // `EXPLAIN ANALYZE <query>` to the clipboard and hands off to the tab that
 // already documents this exact workflow ("Method B" in its own instructions).
 function sqlAnalyzeInQI() {

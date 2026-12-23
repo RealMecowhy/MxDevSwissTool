@@ -53,7 +53,7 @@ const dfw = {
 };
 
 // A column: { field, source, generator, params:{}, role, meta, unique,
-//   emptyPercent, isEnum, enumValues, fk:{parent} }.
+//   emptyPercent, isEnum, enumValues, fk:{parent}, table (inherited columns only) }.
 
 // =========================================================================
 // small helpers
@@ -69,14 +69,20 @@ function dfwNote(html, kind) {
 }
 function dfwShort(name) { return name && name.indexOf('.') !== -1 ? name.split('.')[1] : name; }
 
-// A Mendix id as an exact BigInt (null when there is none). Ids are 64-bit and
-// in a mature app exceed 2^53, past which a JS float can no longer represent
-// consecutive integers — Number(id) + 1 returns the SAME number, so every row
-// would carry an identical id and the INSERT would fail on a unique violation
-// from the second row on. Never put an id through Number().
-function dfwParseId(v) {
-  if (v === null || v === undefined || v === '') return null;
-  try { return BigInt(String(v).trim()); } catch (e) { return null; }
+// The generalisations of an entity, nearest first. A specialised Mendix object is
+// one row with the same id in its own table and in the table of each of these.
+function dfwAncestors(entity) {
+  const out = [];
+  let e = entity;
+  while (e && e.superName) {
+    e = dfwEntityByKey(e.superName);
+    if (!e || !e.table || out.indexOf(e) !== -1) break;
+    out.push(e);
+  }
+  return out;
+}
+function dfwTablesOf(entity) {
+  return [entity.table].concat(dfwAncestors(entity).map(function (a) { return a.table; }));
 }
 function dfwRng() {
   return dfw.repro && DFW.seedRng ? DFW.seedRng(parseInt(dfw.seed, 10) || 1) : Math.random;
@@ -290,11 +296,11 @@ DFW.dfwParseDdl = function () {
   const res = DFW.dfSchemaFromTable(t);
   const cols = res.schema.map(function (s) {
     const src = dfwDdlSource(t, s.name);
-    // The Mendix system id is always literally "id" — give it the same
-    // sequential MAX(id)+1 treatment the live-DB paths use (dfwColsFromEntity),
+    // The Mendix system id is always literally "id" — give it consecutive values
     // instead of a random generator that hands out colliding, non-unique ids.
     if (String(s.name).toLowerCase() === 'id') return dfwMkCol(s.name, src, 'Positive value', { role: 'id', unique: true });
-    return dfwMkCol(s.name, src, s.type);
+    const meta = DFW.dfColumnMeta(t.columns.filter(function (c) { return c.name === s.name; })[0]);
+    return dfwMkCol(s.name, src, s.type, { meta: meta, params: dfwSeedParams(s.type, meta) });
   });
   dfw.colsByEntity[SINGLE_KEY] = cols;
   dfw.order = [SINGLE_KEY];
@@ -425,7 +431,7 @@ DFW.dfwPickEntity = async function (index) {
   if (!e || !e.table) return;
   showLoader('Reading schema…');
   try {
-    const detail = await dfwFetchSchema([e.table], {});
+    const detail = await dfwFetchSchema(dfwTablesOf(e), {});
     if (detail.error) { hideLoader(); window.mtToast(detail.message || 'Could not read the schema.', 'error'); return; }
     dfw.detail = detail;
     dfw.tableName = e.table;
@@ -538,45 +544,55 @@ function dfwFetchSchema(tables, sampleExisting) {
   }).then(function (r) { return r.json(); });
 }
 
-// Turn one entity + the /livedb/seed-schema contract into review columns.
-function dfwColsFromEntity(entity, detail) {
-  const table = entity.table;
-  const columnsByTable = detail.columns || {};
-  const uniqueSet = new Set((detail.uniqueColumns || []).map(function (u) { return String(u).toLowerCase(); }));
-  const cm = {};
-  (columnsByTable[table] || []).forEach(function (c) {
-    cm[String(c.column).toLowerCase()] = {
+// The physical columns of one table (live modes; empty for manual), by lower-cased name.
+function dfwContract(detail, table) {
+  const map = {};
+  (((detail || {}).columns || {})[table] || []).forEach(function (c) {
+    map[String(c.column).toLowerCase()] = {
       column: c.column, dataType: c.dataType, udtName: c.udtName, maxLength: c.maxLength,
       numericScale: c.numericScale, numericPrecision: c.numericPrecision, isNullable: c.isNullable, hasDefault: c.hasDefault,
       family: DFW.seedColumnFamily ? DFW.seedColumnFamily(c) : 'text'
     };
   });
-  const cols = [];
-  const used = new Set();
+  return map;
+}
 
-  // id first — generated, shown read-only (auto from MAX(id)+1 for SQL).
-  const idMeta = cm.id || { column: 'id', family: 'bigint', isNullable: 'NO' };
+// Turn one entity + the /livedb/seed-schema contract into review columns: its own
+// attributes, then the inherited ones, which are stored in the parents' tables.
+function dfwColsFromEntity(entity, detail) {
+  const uniqueSet = new Set((detail.uniqueColumns || []).map(function (u) { return String(u).toLowerCase(); }));
+  const cols = [];
+
+  // id first — generated, shown read-only.
+  const idMeta = dfwContract(detail, entity.table).id || { column: 'id', family: 'bigint', isNullable: 'NO' };
   cols.push({ field: idMeta.column, source: idMeta.dataType || 'bigint', generator: 'Positive value',
     params: {}, role: 'id', meta: idMeta, unique: true, emptyPercent: 0, isEnum: false, enumValues: [] });
-  used.add('id');
 
-  (entity.attributes || []).forEach(function (attr) {
-    const key = String(attr.column || '').toLowerCase();
-    if (!key || used.has(key)) return;
-    const meta = cm[key];
-    if (!meta || meta.family === 'binary') return;
-    const isEnum = /^enum/i.test(String(attr.type || ''));
-    let generator;
-    if (isEnum) generator = 'Enum';
-    else {
-      const inf = DFW.dfInferAttribute ? DFW.dfInferAttribute({ name: attr.name, type: attr.type }) : { type: 'String' };
-      generator = inf.type || 'String';
-    }
-    cols.push({ field: meta.column, source: String(attr.type || meta.dataType), generator: generator,
-      params: dfwSeedParams(generator, meta), role: 'attr', meta: meta,
-      unique: uniqueSet.has((table + '|' + meta.column).toLowerCase()),
-      emptyPercent: meta.isNullable === 'NO' ? 0 : 0, isEnum: isEnum, enumValues: [] });
-    used.add(key);
+  [entity].concat(dfwAncestors(entity)).forEach(function (owner) {
+    const table = owner.table;
+    const cm = dfwContract(detail, table);
+    // The entity name in submetaobjectname is not test data; dfwInserts writes it.
+    const used = new Set(['id', 'submetaobjectname']);
+    (owner.attributes || []).forEach(function (attr) {
+      const key = String(attr.column || '').toLowerCase();
+      if (!key || used.has(key)) return;
+      const meta = cm[key];
+      if (!meta || meta.family === 'binary') return;
+      const isEnum = /^enum/i.test(String(attr.type || ''));
+      let generator;
+      if (isEnum) generator = 'Enum';
+      else {
+        const inf = DFW.dfInferAttribute ? DFW.dfInferAttribute({ name: attr.name, type: attr.type }) : { type: 'String' };
+        generator = inf.type || 'String';
+      }
+      const col = { field: meta.column, source: String(attr.type || meta.dataType), generator: generator,
+        params: dfwSeedParams(generator, meta), role: 'attr', meta: meta,
+        unique: uniqueSet.has((table + '|' + meta.column).toLowerCase()),
+        emptyPercent: 0, isEnum: isEnum, enumValues: [] };
+      if (owner !== entity) { col.table = table; col.source += ' · from ' + dfwShort(owner.name); }
+      cols.push(col);
+      used.add(key);
+    });
   });
   return cols;
 }
@@ -620,8 +636,7 @@ async function dfwBuildMultiThenRender() {
 
   // Do we already have the contract for every selected table?
   const missing = dfw.order.some(function (n) {
-    const t = byName[n] && byName[n].table;
-    return !(dfw.detail && dfw.detail.columns && dfw.detail.columns[t]);
+    return dfwTablesOf(byName[n]).some(function (t) { return !(dfw.detail && dfw.detail.columns && dfw.detail.columns[t]); });
   });
   if (missing) {
     showLoader('Reading schema…');
@@ -698,7 +713,7 @@ function dfwColRow(key, oi, i, c) {
     opts = '<span style="color:var(--text-muted);font-size:0.72rem">&mdash;</span>';
   } else if (c.role === 'id') {
     gen = dfwGenSelect(oi, i, c.generator, true);
-    opts = '<span style="color:var(--text-muted);font-size:0.72rem">auto from MAX(id)+1 (SQL only)</span>';
+    opts = '<span style="color:var(--text-muted);font-size:0.72rem">set automatically (SQL only)</span>';
   } else {
     gen = dfwGenSelect(oi, i, c.generator, false);
     opts = dfwOptionsHtml(key, oi, i, c, editable);
@@ -794,7 +809,7 @@ DFW.dfwSniff = async function (oi, i, btn) {
   if (!c || !c.meta || !DFW.mtDb) return;
   const key = dfw.order[oi];
   const e = dfwEntityByKey(key);
-  const table = dfw.mode === 'single' ? dfw.tableName : (e && e.table);
+  const table = c.table || (dfw.mode === 'single' ? dfw.tableName : (e && e.table));
   if (!table) return;
   const old = btn.innerHTML; btn.disabled = true; btn.innerHTML = 'Sniffing…';
   try {
@@ -865,7 +880,7 @@ function dfwRenderStep4() {
   dfwEl('dfw-panel').innerHTML =
     '<div class="dfw-head"><h2 class="dfw-title">Output</h2><p class="dfw-sub">' + sub + '</p></div>' +
     '<div class="dfw-fmt-grid">' + grid + '</div>' +
-    '<div id="dfw-sqlnote">' + (dfw.format === 'sql' ? dfwSqlNote() : '') + entityTypeCtl + '</div>' +
+    '<div id="dfw-sqlnote">' + (dfw.format === 'sql' ? dfwSqlNote() : '') + entityTypeCtl + dfwNoValuesNote() + '</div>' +
     '<div class="dfw-subhead" style="margin-top:var(--sp-3)">Preview</div>' +
     '<pre class="dfw-preview" id="dfw-preview"></pre>' +
     '<div style="margin-top:var(--sp-3);display:flex;gap:var(--sp-3);align-items:center;flex-wrap:wrap">' +
@@ -877,7 +892,26 @@ function dfwRenderStep4() {
 }
 
 function dfwSqlNote() {
-  return dfwNote('<strong>You commit — not the tool.</strong> The script opens a transaction and stops <em>before</em> committing, so nothing is saved until you decide. Run it, check the rows, then run <code>COMMIT;</code> when sure — or <code>ROLLBACK;</code>. Ids come from <code>MAX(id)+1</code>: stop the app and use a dev/test database.', 'warn');
+  return dfwNote('<strong>You commit — not the tool.</strong> The script opens a transaction and stops <em>before</em> committing, so nothing is saved until you decide. Run it, check the rows, then run <code>COMMIT;</code> when sure — or <code>ROLLBACK;</code>. ' + (dfw.mode === 'manual'
+    ? 'Ids start at 1: without a live database the entity number that Mendix keeps inside every id is not known, so a Mendix app may not accept these rows. Use a database source for a table of a Mendix app.'
+    : 'The ids continue each entity&rsquo;s own Mendix sequence: stop the app and use a dev/test database.'), 'warn');
+}
+
+// Enumerations and custom lists that got no values: their cells stay empty.
+function dfwColsWithoutValues() {
+  const out = [];
+  dfw.order.forEach(function (key) {
+    (dfw.colsByEntity[key] || []).forEach(function (c) {
+      if (dfwHasNoValues(c)) out.push((key === SINGLE_KEY ? '' : dfwShort(key) + '.') + c.field);
+    });
+  });
+  return out;
+}
+function dfwNoValuesNote() {
+  const cols = dfwColsWithoutValues();
+  return cols.length ? dfwNote('No allowed values were given for <strong>' + dfwEsc(cols.join(', ')) +
+    '</strong>, so ' + (cols.length === 1 ? 'it stays' : 'they stay') + ' empty (NULL). Type the values in step 3' +
+    (dfw.mode === 'manual' ? '' : ', or click <strong>Sniff</strong> there') + '.', 'warn') : '';
 }
 
 DFW.dfwSetFormat = function (f) {
@@ -891,12 +925,14 @@ DFW.dfwSetRepro = function (checked) { dfw.repro = !!checked; dfwRenderStep4(); 
 DFW.dfwSetSeed = function (v) { dfw.seed = parseInt(v, 10) || 1; };
 
 // ── value generation shared by preview + emit ────────────────────────────
-function dfwRawValue(c, rowIndex, rng) {
-  if (c.generator === 'Enum' || c.isEnum) {
-    return DFW.dfgGenerate('Enum', { values: c.enumValues && c.enumValues.length ? c.enumValues : (c.params.values || []), weights: c.params.weights || [] },
-      { rowIndex: rowIndex, emptyPercent: c.emptyPercent }, rng);
-  }
-  return DFW.dfgGenerate(c.generator, c.params, { rowIndex: rowIndex, unique: c.unique, emptyPercent: c.emptyPercent }, rng);
+// `seen` is one Set per column and run: it is what keeps a unique column unique.
+function dfwRawValue(c, rowIndex, rng, seen) {
+  if (dfwHasNoValues(c)) return null;
+  return DFW.dfgGenerate(c.generator, c.params,
+    { rowIndex: rowIndex, unique: c.unique, emptyPercent: c.emptyPercent, meta: c.meta, seen: seen, field: c.field }, rng);
+}
+function dfwHasNoValues(c) {
+  return (c.generator === 'Enum' || c.generator === 'Custom list') && !DFW.dfgToList(c.params.values).length;
 }
 
 // Flat output columns: everything except the runtime id (a flat file's rows get
@@ -908,15 +944,19 @@ function dfwFlatCols(key) {
 function dfwPreview() {
   const el = dfwEl('dfw-preview');
   if (!el) return;
+  try { el.textContent = dfwPreviewText(); } catch (e) { el.textContent = 'Cannot generate: ' + e.message; }
+}
+function dfwPreviewText() {
   const rng = Math.random; // preview is always a fresh sample
-  if (dfw.format === 'sql') { el.textContent = dfwBuildSql(3, true); return; }
+  if (dfw.format === 'sql') return dfwBuildSql(3, true);
   const cols = dfwFlatCols(SINGLE_KEY);
-  if (!cols.length) { el.textContent = '(no columns)'; return; }
+  if (!cols.length) return '(no columns)';
   const names = cols.map(function (c) { return c.field; });
   const rows = [];
   const n = Math.min(3, dfw.count);
-  for (let r = 0; r < n; r++) rows.push(cols.map(function (c) { return dfwRawValue(c, r, rng); }));
-  el.textContent = DFW.dfoSerialize(dfw.format, names, rows, { root: 'Data', record: 'Record', entityType: dfw.entityType });
+  const seen = cols.map(function () { return new Set(); });
+  for (let r = 0; r < n; r++) rows.push(cols.map(function (c, i) { return dfwRawValue(c, r, rng, seen[i]); }));
+  return DFW.dfoSerialize(dfw.format, names, rows, { root: 'Data', record: 'Record', entityType: dfw.entityType });
 }
 
 // =========================================================================
@@ -938,9 +978,10 @@ async function dfwGenerateFlat(btn) {
   try {
     const rows = new Array(count);
     const CHUNK = 5000;
+    const seen = cols.map(function () { return new Set(); });
     for (let start = 0; start < count; start += CHUNK) {
       const end = Math.min(start + CHUNK, count);
-      for (let r = start; r < end; r++) rows[r] = cols.map(function (c) { return dfwRawValue(c, r, rng); });
+      for (let r = start; r < end; r++) rows[r] = cols.map(function (c, i) { return dfwRawValue(c, r, rng, seen[i]); });
       showLoader('Generating… ' + Math.round((end / count) * 100) + '%');
       await new Promise(function (res) { setTimeout(res, 0); });
     }
@@ -976,7 +1017,7 @@ async function dfwEnsureMultiDetail() {
   (dfw.model.entities || []).forEach(function (e) { byName[e.name] = e; });
   const tables = [], seen = new Set(), sampleExisting = {};
   function want(t) { if (t && !seen.has(t)) { seen.add(t); tables.push(t); } }
-  dfw.order.forEach(function (n) { want(byName[n] && byName[n].table); });
+  dfw.order.forEach(function (n) { if (byName[n]) dfwTablesOf(byName[n]).forEach(want); });
   dfwApplicableAssociations().forEach(function (item) {
     const a = item.assoc, cfg = dfw.assoc[item.index] || {};
     const oneSelected = !!dfw.sel[a.one];
@@ -1000,7 +1041,7 @@ function dfwBuildSql(sampleRows, preview) {
   return dfwBuildSqlSingle(sampleRows, preview);
 }
 
-function dfwSqlHeader(rowsTotal, tableCount, startId, endId, assumed) {
+function dfwSqlHeader(rowsTotal, tableCount) {
   const dbName = (DFW.mtDb && DFW.mtDb.getConfig && DFW.mtDb.getConfig().database) || '(manual)';
   return [
     '-- =====================================================================',
@@ -1008,13 +1049,10 @@ function dfwSqlHeader(rowsTotal, tableCount, startId, endId, assumed) {
     '-- Database : ' + dbName,
     '-- Generated: ' + new Date().toISOString(),
     '-- Rows     : ' + rowsTotal + ' across ' + tableCount + ' table' + (tableCount === 1 ? '' : 's'),
-    (startId ? '-- Id range : ' + startId + '–' + endId + (assumed
-      ? ' (assumed — no live database was read; if the target table already has rows, change the starting id or it WILL collide)'
-      : ' (single global counter, from MAX(id)+1)') : '-- Ids     : none (no id column)'),
     '--',
     '-- BEFORE YOU RUN THIS:',
-    '--   1. STOP the Mendix app — ids come from MAX(id)+1 and a running runtime',
-    '--      would allocate the same ids and collide.',
+    '--   1. STOP the Mendix app — a running app keeps reserved ids in memory and',
+    '--      would give the same ids to its own objects.',
     '--   2. Run ONLY against a dev/test database you can reset.',
     '--   3. This bypasses the runtime: no microflows or before-commit logic run.',
     '--',
@@ -1024,6 +1062,36 @@ function dfwSqlHeader(rowsTotal, tableCount, startId, endId, assumed) {
     '',
     'BEGIN;'
   ].join('\n');
+}
+
+// The ids of `count` new rows of one table, with the comment that says where they
+// come from and the statement that moves the runtime's own counter past them.
+function dfwIdPlan(table, count) {
+  const live = ((dfw.detail || {}).ids || {})[table];
+  const version = dfw.model && dfw.model.meta && dfw.model.meta.mendixVersion;
+  const plan = DFW.seedIdPlan(live, count, version);
+  const range = '-- ids ' + plan.first + '–' + (plan.first + plan.step * BigInt(Math.max(count, 1) - 1));
+  const lines = [];
+  let update = null;
+  if (plan.entityNumber === null) {
+    lines.push(range + ' (consecutive, from ' + (live ? 'MAX(id)+1'
+      : dfw.mode === 'manual' ? '1 — no live database was read' : '1 — the Bridge sent no id data, restart it and load the table again') + ')',
+      '-- WARNING: Mendix keeps a number of the entity in the upper 16 bits of every id. It is not known here,',
+      '-- so a Mendix app may take these rows for objects of another entity' +
+        (live ? '.' : ', and rows already in the table may collide with them.'));
+  } else {
+    lines.push(range + ' (step ' + plan.step + ', entity number ' + plan.entityNumber + ')');
+    if (plan.nextSequence !== null) {
+      update = '-- The runtime takes new ids from this counter: move it past the rows above.\n' +
+        'UPDATE "mendixsystem$entityidentifier" SET "object_sequence" = GREATEST("object_sequence", ' + plan.nextSequence + ')\n' +
+        ' WHERE "id" = (SELECT "id" FROM "mendixsystem$entity" WHERE "table_name" = \'' + table + '\');';
+    } else {
+      lines.push('-- WARNING: the id counter of the runtime (mendixsystem$entityidentifier) is NOT moved, because how',
+        '-- Mendix ' + (version || 'of an unknown version') + ' counts there is not verified. The app may later give out the same ids:',
+        '-- restore the database after the test.');
+    }
+  }
+  return { id: function (r) { return plan.first + plan.step * BigInt(r); }, lines: lines, update: update };
 }
 
 const DFW_SQL_FOOTER = [
@@ -1043,64 +1111,78 @@ function dfwMetaFor(c) {
   if (c.meta) return c.meta;
   const fam = DFW.dfgFamily ? DFW.dfgFamily(c.generator) : 'text';
   const map = { text: 'text', number: 'exact', bool: 'bool', date: 'date', uuid: 'uuid' };
-  return { family: map[fam] || 'text', numericScale: 0, maxLength: null };
+  return { family: map[fam] || 'text', numericScale: null, maxLength: null };
+}
+
+// The INSERTs for one entity: one per table it is stored in, the most general one
+// first. All of them carry the same ids. `entity` is null for a manual table; `seen`
+// holds the unique values per column of the script, because two entities can share a parent table.
+function dfwInserts(entity, table, cols, idOf, fks, count, rng, seen) {
+  const hasId = cols.some(function (c) { return c.role === 'id'; });
+  const tables = entity ? dfwTablesOf(entity).reverse() : [table];
+  return tables.map(function (t) {
+    const cm = dfwContract(dfw.detail, t);
+    const emit = [];
+    const used = new Set();
+    function add(x) {
+      const key = String(x.field).toLowerCase();
+      if (used.has(key)) return;
+      used.add(key);
+      emit.push(x);
+    }
+    if (hasId && t !== table) add({ role: 'id', field: cm.id ? cm.id.column : 'id' });
+    cols.forEach(function (c) {
+      if ((c.table || table) !== t) return;
+      const key = t + '|' + c.field;
+      if (!seen[key]) seen[key] = new Set();
+      add(c.role === 'id' ? { role: 'id', field: c.field } : { role: 'attr', field: c.field, col: c, meta: dfwMetaFor(c), seen: seen[key] });
+    });
+    if (t === table) (fks || []).forEach(function (fk) { add({ role: 'fk', field: fk.column, meta: fk.meta, values: fk.values }); });
+    // A generalisation's table names the real entity of each row here.
+    if (entity && cm.submetaobjectname) add({ role: 'type', field: cm.submetaobjectname.column, meta: cm.submetaobjectname });
+    // Any required system column the review did not cover (createddate…). Level 0:
+    // owner / changedBy are left to the database (never given an invented user id).
+    Object.keys(cm).forEach(function (key) {
+      const meta = cm[key];
+      if (meta.family === 'binary' || /^(owner|changedby)$/.test(key)) return;
+      if (meta.isNullable === 'NO' && !meta.hasDefault) add({ role: 'system', field: meta.column, meta: meta });
+    });
+
+    const rows = [];
+    for (let r = 0; r < count; r++) {
+      rows.push(emit.map(function (x) {
+        if (x.role === 'id') return String(idOf(r));
+        if (x.role === 'fk') return DFW.seedSqlLiteral(x.values[r], x.meta);
+        if (x.role === 'type') return DFW.seedSqlLiteral(entity.name, x.meta);
+        if (x.role === 'system') return DFW.seedSqlLiteral(dfwSystemValue(x.meta, rng, r), x.meta);
+        return DFW.seedSqlLiteral(dfwRawValue(x.col, r, rng, x.seen), x.meta);
+      }));
+    }
+    return (t === table ? '' : '-- ' + t + ' (inherited part, same ids)\n') +
+      DFW.seedInsertStatement(t, emit.map(function (x) { return x.field; }), rows);
+  });
+}
+
+function dfwNoValuesComment() {
+  const cols = dfwColsWithoutValues();
+  return cols.length ? ['', '-- NOTE: no allowed values were given for ' + cols.join(', ') + ' — left NULL.'] : [];
 }
 
 function dfwBuildSqlSingle(sampleRows, preview) {
   const cols = dfw.colsByEntity[SINGLE_KEY] || [];
   if (!cols.length) return '(no columns)';
   const table = dfw.tableName || 'my_table';
+  const entity = dfw.mode === 'single' ? dfw.model.entities.filter(function (e) { return e.table === table; })[0] : null;
   const rng = preview ? Math.random : dfwRng();
-  const detail = dfw.detail || {};
-  // BigInt throughout: a Mendix id passes 2^53 in a mature app, and float
-  // arithmetic there repeats values instead of incrementing (see dfwParseId).
-  const startId = dfwParseId(detail.startId);
   const count = preview ? Math.min(sampleRows || 3, dfw.count) : dfw.count;
-  const idBase = startId || 1n;
   const hasIdCol = cols.some(function (c) { return c.role === 'id'; });
-
-  // Physical column contract for the table (live single mode; empty for manual).
-  const cm = {};
-  ((detail.columns || {})[table] || []).forEach(function (c) {
-    cm[String(c.column).toLowerCase()] = { column: c.column, family: DFW.seedColumnFamily(c),
-      isNullable: c.isNullable, hasDefault: c.hasDefault, maxLength: c.maxLength, numericScale: c.numericScale, numericPrecision: c.numericPrecision, dataType: c.dataType, udtName: c.udtName };
-  });
-
-  // Emit list: id + reviewed columns, then any required NOT-NULL-without-default
-  // system column the review did not cover (createddate/changeddate…). Level 0:
-  // owner / changedBy are left to the database (never given an invented user id).
-  const emit = [];
-  const used = new Set();
-  cols.forEach(function (c) {
-    const key = String(c.field).toLowerCase();
-    if (used.has(key)) return;
-    emit.push(c.role === 'id' ? { role: 'id', field: c.field } : { role: 'attr', field: c.field, col: c, meta: c.meta || dfwMetaFor(c) });
-    used.add(key);
-  });
-  ((detail.columns || {})[table] || []).forEach(function (c) {
-    const key = String(c.column).toLowerCase();
-    if (used.has(key)) return;
-    const meta = cm[key];
-    if (!meta || meta.family === 'binary') return;
-    if (/^(owner|changedby)$/i.test(c.column)) { used.add(key); return; }
-    if (meta.isNullable === 'NO' && !meta.hasDefault) { emit.push({ role: 'system', field: meta.column, meta: meta }); used.add(key); }
-  });
-
-  const colNames = emit.map(function (x) { return x.field; });
-  const rows = [];
-  for (let r = 0; r < count; r++) {
-    rows.push(emit.map(function (x) {
-      if (x.role === 'id') return String(idBase + BigInt(r));
-      if (x.role === 'system') return DFW.seedSqlLiteral(dfwSystemValue(x.meta, rng, r), x.meta);
-      return DFW.seedSqlLiteral(dfwRawValue(x.col, r, rng), x.meta || dfwMetaFor(x.col));
-    }));
-  }
-  const insert = DFW.seedInsertStatement(table, colNames, rows);
-  const headerStartId = startId || (hasIdCol ? idBase : null);
-  const parts = [dfwSqlHeader(count, 1, headerStartId, headerStartId ? String(idBase + BigInt(count) - 1n) : null, !startId && hasIdCol),
-    '', '-- ' + table + '  (' + count + ' rows)', insert];
-  if (preview) return parts.join('\n') + '\n' + (count < dfw.count ? '-- …' + (dfw.count - count) + ' more rows\n' : '') + DFW_SQL_FOOTER;
-  return parts.join('\n') + '\n' + DFW_SQL_FOOTER;
+  const plan = dfwIdPlan(table, dfw.count);
+  const inserts = dfwInserts(entity, table, cols, plan.id, null, count, rng, {});
+  const parts = [dfwSqlHeader(dfw.count, inserts.length), '', '-- ' + table + '  (' + dfw.count + ' rows)']
+    .concat(hasIdCol ? plan.lines : [], inserts);
+  if (count < dfw.count) parts.push('-- …' + (dfw.count - count) + ' more rows');
+  if (hasIdCol && plan.update) parts.push(plan.update);
+  return parts.concat(dfwNoValuesComment(), DFW_SQL_FOOTER).join('\n');
 }
 
 // Multi: reuse the relational maths (topo already in dfw.order; skewed FK
@@ -1110,20 +1192,17 @@ function dfwBuildSqlMulti(sampleRows, preview) {
   const model = dfw.model;
   const byName = {};
   (model.entities || []).forEach(function (e) { byName[e.name] = e; });
-  const detail = dfw.detail || { columns: {}, existingIds: {}, startId: 1 };
-  const columnsByTable = detail.columns || {};
+  const detail = dfw.detail || {};
   const existingIds = detail.existingIds || {};
   const rng = preview ? Math.random : dfwRng();
 
-  // id pools on one shared counter, parents before children (dfw.order).
-  // BigInt: see dfwParseId — float arithmetic repeats ids past 2^53.
-  let nextId = dfwParseId(detail.startId) || 1n;
-  const startId = nextId;
-  const idPool = {};
+  // Every entity has its own ids, parents before children (dfw.order).
+  const idPool = {}, plans = {};
   dfw.order.forEach(function (n) {
     const count = dfw.sel[n] ? dfw.sel[n].count : 0;
+    plans[n] = dfwIdPlan(byName[n].table, count);
     const ids = new Array(count);
-    for (let i = 0; i < count; i++) { ids[i] = nextId; nextId += 1n; }
+    for (let i = 0; i < count; i++) ids[i] = plans[n].id(i);
     idPool[n] = ids;
   });
 
@@ -1131,27 +1210,17 @@ function dfwBuildSqlMulti(sampleRows, preview) {
   const fkByEntity = {};
   dfw.order.forEach(function (n) { fkByEntity[n] = []; });
   const apps = dfwApplicableAssociations();
-  const cmCache = {};
-  function colMap(table) {
-    if (cmCache[table]) return cmCache[table];
-    const map = {};
-    (columnsByTable[table] || []).forEach(function (c) {
-      map[String(c.column).toLowerCase()] = { column: c.column, family: DFW.seedColumnFamily(c), isNullable: c.isNullable, hasDefault: c.hasDefault, maxLength: c.maxLength, numericScale: c.numericScale, numericPrecision: c.numericPrecision, dataType: c.dataType, udtName: c.udtName };
-    });
-    cmCache[table] = map;
-    return map;
-  }
   for (let ai = 0; ai < apps.length; ai++) {
     const a = apps[ai].assoc;
     if (!dfw.sel[a.many] || dfw.sel[a.many].count <= 0) continue;
     const cfg = dfw.assoc[apps[ai].index] || { mode: 'skew', skew: 1.1, orphanPct: 20, useExisting: false };
     const manyTable = byName[a.many].table;
-    const fkMeta = colMap(manyTable)[String(a.columns[0]).toLowerCase()] || { column: a.columns[0], family: 'bigint', isNullable: 'YES' };
+    const fkMeta = dfwContract(detail, manyTable)[String(a.columns[0]).toLowerCase()] || { column: a.columns[0], family: 'bigint', isNullable: 'YES' };
     const nullable = fkMeta.isNullable !== 'NO';
     let oneIds = [];
     const oneSelected = !!(dfw.sel[a.one] && dfw.sel[a.one].count > 0);
     if (oneSelected) oneIds = oneIds.concat(idPool[a.one] || []);
-    if (!oneSelected || cfg.useExisting) { const t = byName[a.one] && byName[a.one].table; oneIds = oneIds.concat((existingIds[t] || []).map(dfwParseId)); }
+    if (!oneSelected || cfg.useExisting) { const t = byName[a.one] && byName[a.one].table; oneIds = oneIds.concat((existingIds[t] || []).map(BigInt)); }
     if (!oneIds.length) { if (!nullable) return '-- Cannot build: ' + dfwShort(a.many) + ' → ' + dfwShort(a.one) + ' is required but has no parent rows.'; continue; }
     const assignment = DFW.seedDistribute(oneIds, dfw.sel[a.many].count, {
       mode: cfg.mode, cardinality: a.cardinality === '1-1' ? '1-1' : '1-*',
@@ -1161,63 +1230,23 @@ function dfwBuildSqlMulti(sampleRows, preview) {
   }
 
   // Emit, parents first.
-  const parts = [];
-  let rowsTotal = 0;
-  dfw.order.forEach(function (n) { rowsTotal += dfw.sel[n] ? dfw.sel[n].count : 0; });
-  parts.push(dfwSqlHeader(rowsTotal, dfw.order.length, startId, String(nextId - 1n)));
-
+  const parts = [], seen = {};
+  let rowsTotal = 0, tableCount = 0;
   dfw.order.forEach(function (n) {
     const e = byName[n];
-    const table = e.table;
-    const cm = colMap(table);
-    const reviewed = dfw.colsByEntity[n] || [];
-    const used = new Set();
-    const emit = [];
-    // id
-    emit.push({ role: 'id', field: (cm.id ? cm.id.column : 'id') });
-    used.add('id');
-    // reviewed attrs (skip the id row we already added)
-    reviewed.forEach(function (c) {
-      const key = String(c.field).toLowerCase();
-      if (used.has(key) || c.role === 'id') return;
-      emit.push({ role: 'attr', field: c.column || c.field, col: c, meta: c.meta || cm[key] });
-      used.add(key);
-    });
-    // FK columns
-    (fkByEntity[n] || []).forEach(function (fk) {
-      const key = String(fk.column).toLowerCase();
-      if (used.has(key)) return;
-      emit.push({ role: 'fk', field: fk.column, meta: fk.meta, values: fk.values });
-      used.add(key);
-    });
-    // remaining NOT-NULL-without-default system columns (Level 0 owner/changedBy → NULL)
-    (columnsByTable[table] || []).forEach(function (c) {
-      const key = String(c.column).toLowerCase();
-      if (used.has(key)) return;
-      const meta = cm[key];
-      if (!meta || meta.family === 'binary') return;
-      if (/^(owner|changedby)$/i.test(c.column)) { used.add(key); return; }
-      if (meta.isNullable === 'NO' && !meta.hasDefault) { emit.push({ role: 'system', field: meta.column, meta: meta }); used.add(key); }
-    });
-
-    const ids = idPool[n];
-    const count = preview ? Math.min(sampleRows || 2, dfw.sel[n].count) : dfw.sel[n].count;
-    const colNames = emit.map(function (x) { return x.field; });
-    const rowsLit = [];
-    for (let r = 0; r < count; r++) {
-      rowsLit.push(emit.map(function (x) {
-        if (x.role === 'id') return String(ids[r]);
-        if (x.role === 'fk') return DFW.seedSqlLiteral(x.values[r], x.meta);
-        if (x.role === 'system') return DFW.seedSqlLiteral(dfwSystemValue(x.meta, rng, r), x.meta);
-        return DFW.seedSqlLiteral(dfwRawValue(x.col, r, rng), x.meta || dfwMetaFor(x.col));
-      }));
-    }
-    parts.push('', '-- ' + n + '  (' + dfw.sel[n].count + ' rows)', DFW.seedInsertStatement(table, colNames, rowsLit));
-    if (preview && count < dfw.sel[n].count) parts.push('-- …' + (dfw.sel[n].count - count) + ' more rows');
+    const total = dfw.sel[n] ? dfw.sel[n].count : 0;
+    const count = preview ? Math.min(sampleRows || 2, total) : total;
+    const inserts = dfwInserts(e, e.table, dfw.colsByEntity[n] || [], plans[n].id, fkByEntity[n], count, rng, seen);
+    rowsTotal += total;
+    tableCount += inserts.length;
+    parts.push('', '-- ' + n + '  (' + total + ' rows)');
+    parts.push.apply(parts, plans[n].lines.concat(inserts));
+    if (count < total) parts.push('-- …' + (total - count) + ' more rows');
+    if (plans[n].update) parts.push(plans[n].update);
   });
+  parts.unshift(dfwSqlHeader(rowsTotal, tableCount));
   if (dfw._cyclic && dfw._cyclic.length) parts.push('', '-- NOTE: dependency cycle among ' + dfw._cyclic.map(dfwShort).join(', ') + ' — review back-reference FKs.');
-  parts.push(DFW_SQL_FOOTER);
-  return parts.join('\n');
+  return parts.concat(dfwNoValuesComment(), DFW_SQL_FOOTER).join('\n');
 }
 
 function dfwSystemValue(meta, rng, rowIndex) {

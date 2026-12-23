@@ -14,6 +14,82 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## v1.81.0 — 2026-12-23
+
+**Test data, load tests, database advice and the small tools give correct
+results.** Fixes only.
+
+The Data Factory needs the new bridge: restart the tool after the update.
+
+### Fixed
+
+**Data Factory**
+
+- **Ids in the SQL script belong to their own entity.** All tables shared one
+  counter, so orders could get ids of customers. The script now continues the
+  Mendix sequence of each entity. For Mendix 10 and newer it also moves that
+  sequence, so the app does not give out the same ids again. When the number of
+  the entity is not known, the script says so. As before, use it on a
+  development database only.
+- **"Unique" gives different values that fit the column.** Numbers could overflow
+  an integer column and shortened texts could repeat. When there are not enough
+  different values, you get a message.
+- **A specialised entity gets its rows in the tables of its generalisations too.**
+  An enumeration without values stays empty (NULL), not an empty text.
+- **A pasted `CREATE TABLE` keeps columns named `key`, `index` and `period`,** and
+  its text lengths and decimal places are respected.
+
+**Database advice**
+
+- **Index Advisor: no longer calls an index redundant when it is not.** It compares
+  sort direction, operator class, collation and INCLUDE columns as well. An index
+  that repeats the primary key is always found.
+- **SQL Explain: names the table and column the filter belongs to,** also for bitmap
+  scans and aliases. It reads JSON plans, the form Mendix logs. A text that is not a
+  plan is refused instead of "analyzed successfully". A sort key from the plan is
+  shown as text and can no longer run as HTML.
+
+**REST Load Tester**
+
+- **p99 of a small run includes the slowest request,** the time axis starts at 0 s,
+  and a run of thousands of requests in the browser no longer slows the page down.
+- **OpenAPI import: `$ref` in parameters, bodies and paths is followed.** One that the
+  document does not contain is named. Types such as `["integer","null"]` stay
+  numbers, and schemas that refer to each other no longer freeze the tab.
+- **Message Factory: a field set to Keep is sent exactly as pasted.** Long ids, `1.10`
+  and `&amp;` changed. A generated date has the form of the ISO date in the sample.
+
+**OData, diagram, HAR**
+
+- **OData Query Builder: dates, `null` and enumeration values are written the way
+  Mendix expects,** with one slash before the entity and expands nested the v4 way.
+  The tool and its Help now say that it builds OData v4 only.
+- **Domain model diagram: two entities with the same name in different modules are two
+  boxes,** shown as `Module.Entity`. Find entity also works on the canvas.
+- **HAR analyzer: calls of newer Mendix clients are named by their query or operation
+  ID.** "Duplicate calls" now means the same request sent again; different operations
+  are no longer reported.
+
+**Small tools**
+
+- **JWT Decoder:** roles inside objects (Keycloak) are readable. A token whose `nbf` is
+  in the future is "Not Valid Yet". A token without `iat` no longer shows 1970.
+- **Timestamp Converter:** the local time shows the offset that applied on that date.
+  Seconds before 2001 and negative values are read.
+- **Thread dump:** a text that is no thread dump is named as such, and a dump with a
+  deadlock is never called healthy.
+- **Memory Inspector:** histograms from JDK 9 and later are understood.
+- **Excel Converter:** an elapsed time such as `[h]:mm` comes out as `27:30:00`, not as
+  a date in 1900.
+- **Markdown:** code stays as typed, and an empty table cell stays in its column.
+- **Encoder:** pasting never switches the tab. A line above the fields says when the
+  text looks like the other encoding.
+- **Sanitizer:** all 18 Polish letters are restored, also from Windows-1250. Correct text
+  such as `SMÅ BARN` is left alone.
+- **Regex Tester:** an empty match counts as a match.
+
+---
+
 ## v1.80.0 — 2026-12-23
 
 **Logs: results you can rely on, and a search that does not freeze.**

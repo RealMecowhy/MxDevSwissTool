@@ -88,6 +88,14 @@ function archStyleClassId(moduleName) {
   return 'mod_' + String(moduleName).replace(/[^A-Za-z0-9_]/g, '_');
 }
 
+// An entity is shown by its short name, or as Module.Entity when another module
+// in the same drawing has an entity of that name.
+function archEntityLabels(entities) {
+  const seen = new Map();
+  entities.forEach(e => seen.set(e.name, (seen.get(e.name) || 0) + 1));
+  return entities.map(e => (seen.get(e.name) > 1 && e.fullName) || e.name);
+}
+
 // Pure: JSON model -> mermaid classDiagram source. Split out of archGenerate
 // so the colouring and attribute rules are testable without a DOM.
 function archBuildClassDiagram(json, opts) {
@@ -100,12 +108,32 @@ function archBuildClassDiagram(json, opts) {
   let code = 'classDiagram\n';
   const used = new Set();
 
-  entities.forEach(ent => {
+  // The id mermaid knows a class by; ids also answers for the names that
+  // associations, `extends` and `focus` use: the full name, and the short name
+  // where only one entity has it.
+  const labels = archEntityLabels(entities);
+  const taken = new Set(entities.map(e => e.name));
+  const ids = new Map();
+  const classIds = entities.map((ent, i) => {
+    let id = labels[i];
+    if (id !== ent.name) {
+      id = String(id).replace(/[^A-Za-z0-9_]/g, '_');
+      while (taken.has(id)) id += '_';
+      taken.add(id);
+    } else {
+      ids.set(ent.name, id);
+    }
+    if (ent.fullName) ids.set(ent.fullName, id);
+    return id;
+  });
+
+  entities.forEach((ent, i) => {
     const mod = (ent.fullName && String(ent.fullName).indexOf('.') !== -1)
       ? String(ent.fullName).split('.')[0] : null;
     const styleId = (mod && colors.has(mod)) ? archStyleClassId(mod) : null;
     if (styleId) used.add(mod);
-    const decl = `class ${ent.name}${styleId ? ':::' + styleId : ''}`;
+    const label = classIds[i] === ent.name ? '' : `["${labels[i]}"]`;
+    const decl = `class ${classIds[i]}${label}${styleId ? ':::' + styleId : ''}`;
     // Mermaid reads parentheses in a class member as a method signature, so
     // `String(200) Name` renders as a method rather than a field (visibly
     // inconsistent with unparameterised types next to it). The precise type
@@ -125,14 +153,9 @@ function archBuildClassDiagram(json, opts) {
   // the fully qualified name so it stays unambiguous across modules; the
   // arrow is only drawn when that super entity is actually in the diagram,
   // otherwise Mermaid would invent a bare node for a filtered-out class.
-  const byFullName = {};
-  entities.forEach(ent => {
-    if (ent.fullName) byFullName[ent.fullName] = ent.name;
-    byFullName[ent.name] = ent.name;
-  });
-  entities.forEach(ent => {
-    const superName = ent.extends && byFullName[ent.extends];
-    if (superName) code += `  ${superName} <|-- ${ent.name}\n`;
+  entities.forEach((ent, i) => {
+    const superId = ent.extends && ids.get(ent.extends);
+    if (superId) code += `  ${superId} <|-- ${classIds[i]}\n`;
   });
 
   (json.associations || []).forEach(assoc => {
@@ -142,7 +165,7 @@ function archBuildClassDiagram(json, opts) {
     const arrow = assoc.type === '1-*' ? '"1" --> "*"' :
                   assoc.type === '*-*' ? '"*" --> "*"' :
                   assoc.type === '1-1' ? '"1" --> "1"' : '-->';
-    code += `  ${assoc.parent} ${arrow} ${assoc.child} : ${assoc.name}\n`;
+    code += `  ${ids.get(assoc.parent) || assoc.parent} ${arrow} ${ids.get(assoc.child) || assoc.child} : ${assoc.name}\n`;
   });
 
   // Order below is not cosmetic. mermaid's defineClass applies styles by
@@ -150,8 +173,8 @@ function archBuildClassDiagram(json, opts) {
   // ::: and cssClass only ATTACH the name without pulling styles. So every
   // classDef has to come after everything that names it, or it silently
   // styles nothing. Also no trailing ';' — mermaid truncates `#hex;`.
-  const hasFocus = json.focus && entities.some(e => e.name === json.focus);
-  if (hasFocus) code += `  cssClass "${json.focus}" archFocus\n`;
+  const focusId = json.focus && ids.get(json.focus);
+  if (focusId) code += `  cssClass "${focusId}" archFocus\n`;
 
   used.forEach(mod => {
     const c = colors.get(mod);
@@ -160,7 +183,7 @@ function archBuildClassDiagram(json, opts) {
   // Last of all: the focus entity also carries a module class, and the styles
   // that land later win, so this is what makes the highlight beat the module's
   // own thinner stroke.
-  if (hasFocus) code += `  classDef archFocus stroke:${ARCH_FOCUS_STROKE[theme]},stroke-width:4px\n`;
+  if (focusId) code += `  classDef archFocus stroke:${ARCH_FOCUS_STROKE[theme]},stroke-width:4px\n`;
   return code;
 }
 
@@ -337,13 +360,10 @@ function archEsc(s) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function archShortOf(n) {
-  return String(n).indexOf('.') === -1 ? String(n) : String(n).slice(String(n).indexOf('.') + 1);
-}
-
 // Mirrors domainModelToArchJson() on the server so the picker (module-based
 // or neighborhood-based) can re-project without a round trip. `entityNames`
-// is a Set of full names to keep, or null for the whole model.
+// is a Set of full names to keep, or null for the whole model. Associations
+// name their entities in full: two modules can both have an `Order`.
 function archProjectEntities(model, entityNames) {
   const wanted = entityNames;
   const entities = model.entities.filter(e => !wanted || wanted.has(e.name));
@@ -358,7 +378,7 @@ function archProjectEntities(model, entityNames) {
     })),
     associations: model.associations
       .filter(a => names.has(a.one) && names.has(a.many))
-      .map(a => ({ name: a.shortName, parent: archShortOf(a.one), child: archShortOf(a.many), type: a.cardinality }))
+      .map(a => ({ name: a.shortName, parent: a.one, child: a.many, type: a.cardinality }))
   };
 }
 
@@ -463,7 +483,7 @@ window.archExploreFrom = async function (query, radius) {
   // Carried inside the JSON rather than through a side channel, so it travels
   // the existing "JSON -> #arch-input -> archGenerate" pipeline, survives
   // Copy Mermaid, and works for a hand-pasted model too.
-  projected.focus = start.shortName;
+  projected.focus = start.name;
   document.getElementById('arch-input').value = JSON.stringify(projected, null, 2);
   // Awaited on purpose: archRenderMermaid is async (it may fetch the 3.5 MB
   // renderer on first use), and it overwrites #arch-output when it finally
@@ -472,9 +492,9 @@ window.archExploreFrom = async function (query, radius) {
   // and silently wipe it back out to a stale Mermaid SVG.
   await archGenerate();
 
-  const shortToFull = new Map();
-  archLiveModel.entities.forEach(e => { if (neighborhood.has(e.name)) shortToFull.set(e.shortName, e.name); });
-  archExploreState = { radius: hops, shortToFull, center: start.name };
+  const labels = archEntityLabels(projected.entities);
+  const labelToFull = new Map(projected.entities.map((e, i) => [labels[i], e.fullName]));
+  archExploreState = { radius: hops, labelToFull, center: start.name };
   setStatus(`${start.shortName} + ${neighborhood.size - 1} neighbor(s) within ${hops} hop(s) — ${projected.entities.length} entities · ${projected.associations.length} associations.`);
 
   // "Explore" now means the interactive canvas, not the Mermaid diagram —
@@ -807,10 +827,10 @@ function archInitPanZoom() {
       const node = target && target.closest('g.node, g.classGroup, g[class*="class"]');
       const text = node ? (node.textContent || '').trim() : '';
       // Longest name first: "UserToken" must not be shadowed by a "User" prefix match.
-      const shortName = Array.from(archExploreState.shortToFull.keys())
+      const label = Array.from(archExploreState.labelToFull.keys())
         .sort((a, b) => b.length - a.length)
         .find(name => text.startsWith(name));
-      if (shortName) window.archExploreFrom(archExploreState.shortToFull.get(shortName), archExploreState.radius);
+      if (label) window.archExploreFrom(archExploreState.labelToFull.get(label), archExploreState.radius);
     }
   });
 }
@@ -891,9 +911,9 @@ window.archSearchEntity = function () {
   if (!q) { if (status) status.textContent = ''; return; }
   const svg = document.querySelector('#arch-output svg');
   if (!svg) { if (status) status.textContent = 'Generate a diagram first.'; return; }
-  const nodes = Array.from(svg.querySelectorAll('g.node, g.classGroup, g[class*="class"]'));
+  const nodes = Array.from(svg.querySelectorAll('g.node, g.classGroup, g[class*="class"], g.ac-entity'));
   const match = nodes.find(n => {
-    const label = n.textContent || '';
+    const label = n.getAttribute('data-entity') || n.textContent || '';
     return label.toLowerCase().indexOf(q) !== -1;
   });
   if (!match) { if (status) status.textContent = `No entity matching "${q}".`; return; }
@@ -986,6 +1006,7 @@ window.archProjectModel = archProjectModel;
 window.archProjectEntities = archProjectEntities;
 window.archEntityNeighborhood = archEntityNeighborhood;
 window.archBuildClassDiagram = archBuildClassDiagram;
+window.archEntityLabels = archEntityLabels;
 window.archResolveAttrMode = archResolveAttrMode;
 window.archAssignModuleColors = archAssignModuleColors;
 

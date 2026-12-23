@@ -107,7 +107,7 @@
         <line x1="7" y1="12" x2="17" y2="12" stroke-width="3.5"></line>
       </svg>
     </div>
-    <div><div class="logo-text">MxDev Swiss Tool</div><div class="logo-sub">Developer Toolkit v1.80.0</div></div>
+    <div><div class="logo-text">MxDev Swiss Tool</div><div class="logo-sub">Developer Toolkit v1.81.0</div></div>
   </div>
   <div id="sidebar-nav">
     <button type="button" class="nav-item active" data-tool="home" onclick="navigate('home',this)">
@@ -291,7 +291,7 @@
     <div id="topbar-icon" aria-hidden="true"></div>
     <div id="topbar-info">
       <div id="topbar-titlebar"><h1 id="topbar-title">Home</h1></div>
-      <div id="topbar-subtitle">MxDev Swiss Tool v1.80.0</div>
+      <div id="topbar-subtitle">MxDev Swiss Tool v1.81.0</div>
     </div>
     <div id="topbar-spacer"></div>
     <button class="topbar-btn" id="topbar-search-btn" onclick="if(window.openCommandPalette)window.openCommandPalette()" title="Search tools (Ctrl+K)" style="margin-right:12px">
@@ -1406,7 +1406,7 @@
           </details>
           <div class="form-group" style="margin-bottom:var(--sp-3)">
             <div class="form-label">PostgreSQL EXPLAIN Output</div>
-            <textarea class="code-area" id="sql-explain-input" rows="8" placeholder="Paste EXPLAIN (or EXPLAIN ANALYZE) text here..."></textarea>
+            <textarea class="code-area" id="sql-explain-input" rows="8" placeholder="Paste EXPLAIN (or EXPLAIN ANALYZE) output here, text or JSON..."></textarea>
           </div>
           <button class="btn btn-primary btn-sm" onclick="visualizeSqlExplain()" style="align-self:flex-start">Visualize Query Plan <kbd>Ctrl+Enter</kbd></button>
           <div id="sql-explain-result" style="margin-top:var(--sp-4);display:none;background:var(--bg-elevated);padding:var(--sp-4);border-radius:var(--r-md);border:1px solid var(--border);flex:1;overflow:auto;"></div>
@@ -1754,7 +1754,7 @@
         <div class="form-group" style="margin-bottom:var(--sp-4)"><div class="form-label">Service Base URL</div><input class="input input-mono" id="odata-base" placeholder="https://myapp.mendixcloud.com/odata/PublishedService/v1" oninput="odataBuild()"></div>
         <div class="grid-2" style="gap:var(--sp-4);margin-bottom:var(--sp-4)">
           <div class="form-group"><div class="form-label">Entity / Resource</div><input class="input input-mono" id="odata-entity" placeholder="Customers" oninput="odataBuild()"></div>
-          <div class="form-group"><div class="form-label">$format</div><select class="select" id="odata-format" onchange="odataBuild()"><option value="">default (JSON)</option><option value="json">json</option><option value="xml">xml</option></select></div>
+          <div class="form-group"><div class="form-label">$format</div><select class="select" id="odata-format" onchange="odataBuild()"><option value="">default (JSON)</option><option value="json">json</option></select></div>
         </div>
         <div class="grid-2" style="gap:var(--sp-4);margin-bottom:var(--sp-4)">
           <div class="form-group">
@@ -1768,7 +1768,7 @@
         <div class="grid-2" style="gap:var(--sp-4);margin-bottom:var(--sp-4)">
           <div class="form-group">
             <div class="form-label">$expand</div>
-            <input class="input input-mono" id="odata-expand" placeholder="Orders,Orders/Items" oninput="odataBuild()">
+            <input class="input input-mono" id="odata-expand" placeholder="Orders($expand=Items)" oninput="odataBuild()">
             <div id="odata-expand-rows" style="margin-top:var(--sp-2)"></div>
             <button type="button" class="btn btn-ghost btn-xs" onclick="window.odataAddExpandPath()">+ Add expand path</button>
           </div>
@@ -1779,7 +1779,7 @@
           <div class="form-group"><div class="form-label">$skip</div><input class="input input-mono" id="odata-skip" type="number" placeholder="0" oninput="odataBuild()" style="width:100px"></div>
           <div class="form-group"><div class="form-label">$count</div><select class="select" id="odata-count" onchange="odataBuild()" style="width:100px"><option value="">none</option><option value="true">true</option><option value="false">false</option></select></div>
         </div>
-        <div class="form-label" style="margin-bottom:var(--sp-2)">Generated URL</div>
+        <div class="form-label" style="margin-bottom:var(--sp-2)">Generated URL (OData v4)</div>
         <div class="odata-url-display" id="odata-url-display"><span style="color:var(--text-muted)">Fill in the fields above...</span></div>
       </div>
     </div>
@@ -3473,12 +3473,12 @@ EntityName -> OtherEntity : Association"></textarea>
           <div id="har-detections"></div>
 
           <div class="card">
-            <div class="card-header"><span style="font-weight:600">Operations (grouped by microflow / XPath, slowest first)</span></div>
+            <div class="card-header"><span style="font-weight:600">Operations (grouped by microflow / XPath / operation ID, slowest first)</span></div>
             <div class="card-body" style="padding:0;overflow-x:auto">
               <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
                 <thead><tr style="text-align:left;color:var(--text-muted);background:var(--bg-elevated)">
                   <th style="padding:8px 10px">Action</th>
-                  <th style="padding:8px 10px">Microflow / XPath</th>
+                  <th style="padding:8px 10px">Microflow / XPath / operation ID</th>
                   <th style="padding:8px 10px;text-align:right">Count</th>
                   <th style="padding:8px 10px;text-align:right">Total</th>
                   <th style="padding:8px 10px;text-align:right">Avg</th>
