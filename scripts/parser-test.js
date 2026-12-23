@@ -7016,6 +7016,50 @@ const lt = require('../server/lib/log-tail.js');
   eq('lt: an oversized growth reads the tail', big.start, 10 * 1024 * 1024 - 2 * 1024 * 1024);
   eq('lt: an oversized growth reports the skipped middle', big.skippedBytes, 8 * 1024 * 1024);
   eq('lt: garbage sizes -> null', lt.computeTailRead('x', null), null);
+
+  const half = Buffer.from('a\r\nzażó\nb ż').subarray(0, -1); // ends inside the two bytes of "ż"
+  const whole = lt.takeWholeLines(half);
+  eq('lt: only finished lines are taken', JSON.stringify(whole.lines), '["a","zażó"]');
+  eq('lt: the unfinished one is read again from its first byte', half.subarray(whole.bytes).toString().slice(0, 2), 'b ');
+  eq('lt: nothing finished yet -> nothing taken', JSON.stringify(lt.takeWholeLines(Buffer.from('half'))), '{"lines":[],"bytes":0}');
+  eq('lt: asked for all, the unfinished line is taken too', JSON.stringify(lt.takeWholeLines(Buffer.from('a\nb'), true)), '{"lines":["a","b"],"bytes":3}');
+  eq('lt: a full read without a line end does not stall the tail', lt.takeWholeLines(Buffer.alloc(lt.MAX_TAIL_BYTES, 65)).bytes, lt.MAX_TAIL_BYTES);
+})();
+
+// ── Self-update script (server/lib/update-script.js) ───────────────────────
+const us = require('../server/lib/update-script.js');
+(function () {
+  const os = require('os');
+  const bat = us.buildUpdateScript({ currentVersion: '1.0.0', latestVersion: '1.1.0 & calc', port: 9999, repo: 'o/r', oldWindowPid: 42 });
+  ok('us: the script is plain ASCII, cmd reads it in any code page', /^[\x00-\x7f]*$/.test(bat));
+  ok('us: it names no path of its own', !/[a-z]:\\/i.test(bat) && /robocopy "%MXDEV_PKG%" "%MXDEV_APP%"/.test(bat));
+  eq('us: every robocopy gives up on a locked file', bat.match(/^robocopy .*/gm).filter(l => !/ \/R:\d+ \/W:\d+ /.test(l)).length, 0);
+  ok('us: a failed copy puts the old files back and starts the bridge',
+    /:copy_failed[\s\S]*robocopy "%MXDEV_BACKUP%"[\s\S]*call :start_bridge/.test(bat));
+  ok('us: a version cannot add a command', !/& calc/.test(bat));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mxdev-us-'));
+  const put = (rel, text) => { const f = path.join(dir, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
+  put('Mikołaj/app/public/a.js', 'old'); put('Mikołaj/app/mine.txt', 'mine');
+  put('pkg/public/a.js', 'new'); put('pkg/public/added.js', 'new');
+  const saved = path.join(dir, 'Mikołaj', 'backup');
+  us.backupReplacedFiles(path.join(dir, 'pkg'), path.join(dir, 'Mikołaj', 'app'), saved);
+  eq('us: the backup holds the replaced files and only those',
+    JSON.stringify(fs.readdirSync(saved)) + JSON.stringify(fs.readdirSync(path.join(saved, 'public'))), '["public"]["a.js"]');
+  eq('us: with their old content', fs.readFileSync(path.join(saved, 'public', 'a.js'), 'utf8'), 'old');
+  fs.rmSync(dir, { recursive: true, force: true });
+})();
+
+// ── Running Mendix app (server/lib/runtime-process.js) ─────────────────────
+const { deploymentPathOf } = require('../server/lib/runtime-process.js');
+(function () {
+  const jar = '"C:\\Java\\bin\\javaw.exe" -Xmx1g -jar "C:\\Program Files\\Mendix\\runtimelauncher.jar" ';
+  eq('rp: a quoted path', deploymentPathOf(jar + '"C:\\Apps\\My App\\deployment"'), 'C:\\Apps\\My App\\deployment');
+  eq('rp: an apostrophe is part of the path', deploymentPathOf(jar + '"C:\\Users\\O\'Brien\\deployment" -x'), 'C:\\Users\\O\'Brien\\deployment');
+  eq('rp: Polish letters', deploymentPathOf(jar + '"C:\\Users\\Mikołaj\\deployment\\"'), 'C:\\Users\\Mikołaj\\deployment');
+  eq('rp: without quotes', deploymentPathOf('javaw -jar C:\\M\\runtimelauncher.jar C:\\O\'B\\app\\deployment --port 1'), 'C:\\O\'B\\app\\deployment');
+  eq('rp: another program', deploymentPathOf('javaw -jar other.jar'), null);
+  eq('rp: no command line', deploymentPathOf(null), null);
 })();
 
 // ── Self-update package verification (plan 001, server/lib/update-verify.js) ──
@@ -7339,6 +7383,28 @@ async function runPerfAbortedBodyTests() {
   eq('perf: a body cut off mid-transfer is one error', stats.errors, 1);
   eq('perf: a cut-off body is not counted as 200', stats.statusCounts['200'], undefined);
   eq('perf: a cut-off body is named in the status table', stats.statusCounts['Aborted body'], 1);
+
+  // fetch() turns these down before anything is sent. A continuous run then went
+  // round without ever letting a timer or another route in.
+  const refused = (cfg) => { try { perfSession.startSession(Object.assign({ url: 'http://127.0.0.1:9/', mode: 'continuous' }, cfg)); return 'started'; } catch (e) { return e.statusCode + ' ' + e.message; } };
+  ok('perf: a header value with "ł" is refused by name', /^400 .*"X-User"/.test(refused({ headers: { 'X-User': 'Michał' } })), refused({ headers: { 'X-User': 'Michał' } }));
+  ok('perf: a header name with a space is refused', /^400 .*"X User"/.test(refused({ headers: { 'X User': '1' } })));
+  ok('perf: a password in the URL is refused', /^400 .*Authorization/.test(refused({ url: 'http://u:p@127.0.0.1:9/' })));
+  const blocked = perfSession.startSession({ url: 'http://127.0.0.1:9/', mode: 'continuous', concurrency: 1 }); // port 9: never sent
+  await new Promise(r => setTimeout(r, 50));
+  perfSession.stop(blocked.sessionId);
+  await new Promise(r => setTimeout(r, 400));
+  eq('perf: a run of requests that fail at once can be stopped', perfSession.getStats(blocked.sessionId).session.running, false);
+
+  // `mx show-version` ends at once, and its output file closes before it does.
+  const outFile = path.join(require('os').tmpdir(), 'mxdev-mxrun-' + process.pid + '.txt');
+  const run = await Promise.race([
+    mxt.mxRun(process.execPath, ['-e', 'console.log("11.6.0")'], { outFile: outFile }),
+    new Promise(r => setTimeout(() => r('never finished'), 5000))
+  ]);
+  eq('mx: a run that writes to a file finishes', run.code, 0);
+  eq('mx: with the whole output in it', fs.readFileSync(outFile, 'utf8').trim(), '11.6.0');
+  fs.unlinkSync(outFile);
 }
 
 // ── Telemetry: Prometheus text parser (review A17) ──────────────────────────

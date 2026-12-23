@@ -602,6 +602,7 @@ async function run() {
       const base = { status: 'online', version: '9.9.9', logLinesCount: 12,
         otel: { port: 4318, tracesReceived: 1, logsReceived: 2, metricsReceived: 3 } };
       r.online = window.mtBridgePopoverHtml(Object.assign({ logFile: 'C:/logs/app.log' }, base));
+      r.noOtlp = window.mtBridgePopoverHtml(Object.assign({}, base, { otel: { port: 4318, error: 'port 4318 is used by another program' } }));
       r.untailed = window.mtBridgePopoverHtml(Object.assign({ logFile: 'Not found' }, base));
       r.hostile = window.mtBridgePopoverHtml(Object.assign({ logFile: 'C:/x/<img src=x onerror=alert(1)>.log' }, base));
       return r;
@@ -614,8 +615,34 @@ async function run() {
     eq('Escape closes it and returns focus to the indicator', bridgePop.escClosed + ' ' + bridgePop.focusBack, 'true true');
     eq('a click elsewhere closes it', bridgePop.outsideClosed, true);
     ok('online: version, port and the tailed file', /9\.9\.9/.test(bridgePop.online) && /4318/.test(bridgePop.online) && /app\.log/.test(bridgePop.online), bridgePop.online.slice(0, 300));
+    ok('online, OTLP port taken: says so and shows no counts', /off &mdash; port 4318 is used/.test(bridgePop.noOtlp) && !/traces/.test(bridgePop.noOtlp) && (bridgePop.noOtlp.match(/<dd>/g) || []).length === (bridgePop.noOtlp.match(/<\/dd>/g) || []).length, bridgePop.noOtlp.slice(0, 300));
     ok('online, nothing tailed: points to where a file is set', /Metrics &amp; Telemetry|Metrics & Telemetry/.test(bridgePop.untailed), bridgePop.untailed.slice(0, 300));
     ok('the tailed path is escaped', !/<img/.test(bridgePop.hostile), bridgePop.hostile.slice(0, 300));
+
+    // A restarted bridge is not proof of an update: after a failed copy the
+    // updater puts the old version back and starts that one.
+    const failedUpdate = await page.evaluate(async () => {
+      const realFetch = window.fetch;
+      let token = 'before';
+      const json = (o) => Promise.resolve(new Response(JSON.stringify(o)));
+      window.fetch = (url) => {
+        if (/update\/check/.test(url)) return json({ updateAvailable: true, currentVersion: '1.0.0', latestVersion: '1.1.0', releases: [], releasePageUrl: '#' });
+        if (/update\/apply/.test(url)) { token = 'after'; return json({ success: true }); }
+        return json({ status: 'online', version: '1.0.0', token: token });
+      };
+      try {
+        await (await import('/js/components/update-checker.js')).initUpdateChecker();
+        document.getElementById('update-btn-auto').click();
+        const text = () => document.getElementById('update-progress-text').textContent;
+        for (let i = 0; i < 40 && !/not applied|reloading/.test(text()); i++) await new Promise(r => setTimeout(r, 100));
+        return { text: text(), buttons: document.getElementById('update-actions').style.display };
+      } finally {
+        window.fetch = realFetch;
+        const modal = document.getElementById('update-modal');
+        if (modal) modal.remove();
+      }
+    });
+    ok('an update that was rolled back is not reported as done', /not applied, v1\.0\.0 is running/.test(failedUpdate.text) && failedUpdate.buttons === 'flex', JSON.stringify(failedUpdate));
 
     // Review UX-09: one database connection for the whole app. Metrics & Telemetry
     // had its own five fields, so the same credentials were typed twice and the

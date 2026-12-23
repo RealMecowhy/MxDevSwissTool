@@ -149,7 +149,7 @@ Everything else works without it.
 
 Shortly after startup the tool checks [GitHub Releases](https://github.com/RealMecowhy/MxDevSwissTool/releases) for a newer version (a single anonymous API call; silent when offline or blocked by a proxy). When one exists, a popup shows the release notes of everything you missed and offers two paths:
 
-* **Update now** — the bridge downloads the release ZIP, unpacks it, replaces its own files via a small updater window and restarts. The UI reloads automatically on the new version.
+* **Update now** — the bridge downloads the release ZIP, unpacks it, replaces its own files via a small updater window and restarts. The UI reloads automatically on the new version. If a file is in use by another program, the update says which one and changes nothing.
 * **Download ZIP** — manual fallback for locked-down machines: grab the ZIP and unpack it over the tool folder, then start the launcher again.
 
 You can also snooze the reminder for a day or skip a version entirely.
@@ -181,4 +181,4 @@ The toolkit is a Progressive Web App. On first load a service worker caches the 
 * [public/](public) - Web frontend application interface (HTML, CSS, JS).
 * [server/](server) - Local Node.js bridge server (`mendix-observability-bridge.js`).
 * [scripts/](scripts) - Build and maintain utility scripts.
-* `Start-MxDevSwissTool.bat` - Quick launch script for Windows. Creates an optional `runtime/` folder if you let it download portable Node.js.
+* `Start-MxDevSwissTool.bat` - Quick launch script for Windows. Creates an optional `runtime/` folder if you let it download portable Node.js (checked against the checksum on nodejs.org).

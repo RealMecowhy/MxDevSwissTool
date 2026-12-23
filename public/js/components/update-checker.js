@@ -135,8 +135,9 @@ async function startAutoUpdate(info, overlay) {
   try {
     // Fresh token right before applying: it authenticates the POST and is the
     // restart baseline — every bridge process generates a new random token, so
-    // a changed token in /status is definitive proof the new bridge is up
-    // (the restart can be faster than one polling interval).
+    // a changed token in /status is definitive proof the bridge was restarted
+    // (the restart can be faster than one polling interval). Its version says
+    // whether that is the new one, or the old one put back after a failed copy.
     const before = await fetchStatus();
     const data = await (await fetch('http://localhost:9999/update/apply', {
       method: 'POST',
@@ -148,14 +149,18 @@ async function startAutoUpdate(info, overlay) {
     setProgress('Update in progress — the local bridge is restarting…');
     waitForNewVersion(info, overlay, before.token);
   } catch (err) {
-    const spinner = document.getElementById('update-spinner');
-    if (spinner) spinner.style.display = 'none';
-    setProgress(`Automatic update failed: ${err.message}`);
-    if (actions) actions.style.display = 'flex';
-    if (closeBtn) closeBtn.style.display = '';
-    const hint = document.getElementById('update-manual-hint');
-    if (hint) hint.style.display = 'block';
+    updateFailed(`Automatic update failed: ${err.message}`);
   }
+}
+
+// Gives the dialog its buttons back, with the manual way next to the reason.
+function updateFailed(text) {
+  const show = (id, display) => { const el = document.getElementById(id); if (el) el.style.display = display; };
+  show('update-spinner', 'none');
+  setProgress(text);
+  show('update-actions', 'flex');
+  show('update-modal-close', '');
+  show('update-manual-hint', 'block');
 }
 
 function waitForNewVersion(info, overlay, tokenBefore) {
@@ -163,9 +168,12 @@ function waitForNewVersion(info, overlay, tokenBefore) {
   const timer = setInterval(async () => {
     try {
       const status = await fetchStatus();
-      const updated = status && (status.version === info.latestVersion ||
-        (status.token && status.token !== tokenBefore));
-      if (updated) {
+      if (status && status.token !== tokenBefore && status.version !== info.latestVersion) {
+        clearInterval(timer);
+        updateFailed(`The update was not applied, v${status.version} is running again. The updater window says why.`);
+        return;
+      }
+      if (status && status.version === info.latestVersion) {
         clearInterval(timer);
         saveState({ skipVersion: null, snoozeUntil: 0 });
         setProgress(`Updated to v${info.latestVersion} — reloading…`);
@@ -175,15 +183,7 @@ function waitForNewVersion(info, overlay, tokenBefore) {
     } catch (e) { /* bridge restarting — keep waiting */ }
     if (Date.now() > deadline) {
       clearInterval(timer);
-      const spinner = document.getElementById('update-spinner');
-      if (spinner) spinner.style.display = 'none';
-      setProgress('The bridge did not come back with the new version. Check the updater window, or update manually with the ZIP.');
-      const actions = document.getElementById('update-actions');
-      const closeBtn = document.getElementById('update-modal-close');
-      if (actions) actions.style.display = 'flex';
-      if (closeBtn) closeBtn.style.display = '';
-      const hint = document.getElementById('update-manual-hint');
-      if (hint) hint.style.display = 'block';
+      updateFailed('The bridge did not come back with the new version. Check the updater window, or update manually with the ZIP.');
     }
   }, 2500);
   // Prevent accidental dismissal while files are being replaced

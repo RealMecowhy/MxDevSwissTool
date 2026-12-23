@@ -8,8 +8,15 @@ echo ==============================================================
 echo.
 
 rem A portable copy in runtime\ takes priority, then Node.js from PATH.
+rem It is tried out first: a download that was cut off leaves a file that never
+rem starts. PowerShell does it because cmd would stop at a Windows message box.
 set "NODE_EXE=%~dp0runtime\node.exe"
-if exist "%NODE_EXE%" goto :node_found
+if not exist "%NODE_EXE%" goto :no_portable
+powershell -NoProfile -Command "try { & '.\runtime\node.exe' -v | Out-Null } catch { exit 3 }"
+if not %errorlevel%==3 goto :node_found
+echo [!] runtime\node.exe is damaged (a download that was cut off?) and is not used.
+echo.
+:no_portable
 set "NODE_EXE=node"
 where node >nul 2>&1
 if %errorlevel%==0 goto :node_found
@@ -27,10 +34,14 @@ if errorlevel 2 goto :manual_help
 echo.
 echo Downloading portable Node.js (this can take a few minutes)...
 if not exist "%~dp0runtime" mkdir "%~dp0runtime"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://nodejs.org/dist/latest-v24.x/win-x64/node.exe' -OutFile '%~dp0runtime\node.exe'"
+rem The download gets its final name only when it is complete and its checksum
+rem matches the one nodejs.org publishes.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $url='https://nodejs.org/dist/latest-v24.x/'; $part='runtime\node.exe.part'; Invoke-WebRequest -UseBasicParsing -Uri ($url + 'win-x64/node.exe') -OutFile $part; $sums=(Invoke-WebRequest -UseBasicParsing -Uri ($url + 'SHASUMS256.txt')).Content; $hash=(Get-FileHash $part -Algorithm SHA256).Hash; if ($sums -notmatch ($hash + '\s+win-x64/node\.exe')) { throw 'The checksum does not match.' }; Move-Item -Force $part 'runtime\node.exe'"
+if errorlevel 1 goto :download_failed
 set "NODE_EXE=%~dp0runtime\node.exe"
-if exist "%NODE_EXE%" goto :node_found
+goto :node_found
 
+:download_failed
 echo.
 echo [!] The download failed (a corporate proxy or firewall may be blocking it).
 :manual_help

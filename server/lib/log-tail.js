@@ -23,4 +23,15 @@ function computeTailRead(lastSize, newSize, maxBytes) {
   return { start: now - cap, length: cap, skippedBytes: growth - cap };
 }
 
-module.exports = { MAX_TAIL_BYTES, computeTailRead };
+// The complete lines in what was read, and how many bytes they take. The rest is
+// a line still being written; the caller reads it again once it has grown, so
+// neither the line nor a character of two bytes is ever cut in half. `all` takes
+// that rest as a line too. So does a read of MAX_TAIL_BYTES without a line end,
+// which would otherwise be repeated forever.
+function takeWholeLines(buf, all) {
+  let bytes = buf.lastIndexOf(10) + 1;
+  if (all || (!bytes && buf.length >= MAX_TAIL_BYTES)) bytes = buf.length;
+  return { lines: buf.toString('utf8', 0, bytes).split(/\r?\n/).filter(Boolean), bytes };
+}
+
+module.exports = { MAX_TAIL_BYTES, computeTailRead, takeWholeLines };

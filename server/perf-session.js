@@ -220,6 +220,19 @@ function startSession(config) {
     if (!hasContentType && ct) headers['Content-Type'] = ct;
   }
 
+  // fetch() refuses these before anything is sent, for every request alike.
+  const target = new URL(probeUrl);
+  if (target.username || target.password) {
+    throw fail('A user name and password in the URL cannot be sent. Use an Authorization header instead.', 400);
+  }
+  Object.keys(headers).forEach(name => {
+    try {
+      new Headers([[name, headers[name]]]);
+    } catch (e) {
+      throw fail(`The header "${name}" cannot be sent. A name has no spaces, and neither the name nor the value may hold characters such as "ł" or "€".`, 400);
+    }
+  });
+
   session = {
     id: String(nextId++),
     running: true,
@@ -371,6 +384,9 @@ async function runWorker(s) {
         else status = err && err.aborted ? 'Aborted body' : 'Error';
       }
       record(s, id, t0, Date.now(), status);
+      // A request that fails without touching the network never leaves the
+      // microtask queue; without this turn no timer or route would run again.
+      if (status === 'Error') await new Promise(setImmediate);
     }
   } finally {
     s.workers--;

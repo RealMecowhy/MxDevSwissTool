@@ -5,6 +5,7 @@
   "devel": true,
   "globals": {
     "fetch": false,
-    "AbortSignal": false
+    "AbortSignal": false,
+    "Headers": false
   }
 }

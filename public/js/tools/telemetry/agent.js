@@ -51,7 +51,7 @@ export function tmConnectAgent() {
 
       document.getElementById('tm-agent-info-text').innerHTML = `
         Log File: <code style="color:var(--accent);background:rgba(0,0,0,0.2);padding:2px 4px;border-radius:3px">${escHtml(logFile)}</code>${logNote}
-        ${data.otel ? `| OTLP Collector: <code style="color:var(--info);background:rgba(0,0,0,0.2);padding:2px 4px;border-radius:3px">:${data.otel.port}</code> (Traces/Logs: <strong style="color:var(--success)">${data.otel.tracesReceived}/${data.otel.logsReceived}</strong>)` : ''}
+        ${data.otel && data.otel.error ? `| OTLP Collector: off (${escHtml(data.otel.error)})` : data.otel ? `| OTLP Collector: <code style="color:var(--info);background:rgba(0,0,0,0.2);padding:2px 4px;border-radius:3px">:${data.otel.port}</code> (Traces/Logs: <strong style="color:var(--success)">${data.otel.tracesReceived}/${data.otel.logsReceived}</strong>)` : ''}
       `;
 
       btn.classList.remove('btn-primary');

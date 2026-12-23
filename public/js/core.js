@@ -185,7 +185,7 @@ async function navigate(toolId, navEl, initialTab) {
   document.getElementById('topbar-title').textContent = tool.label;
   // The browser tab and history carry the tool too, and a screen reader hears the switch.
   document.title = (toolId === 'home') ? 'MxDev Swiss Tool — Developer Toolkit' : tool.label + ' — MxDev Swiss Tool';
-  document.getElementById('topbar-subtitle').textContent = (toolId === 'home') ? 'MxDev Swiss Tool v1.78.0' : (tool.desc || '');
+  document.getElementById('topbar-subtitle').textContent = (toolId === 'home') ? 'MxDev Swiss Tool v1.79.0' : (tool.desc || '');
   const previousTool = currentTool;
   currentTool = toolId;
   window.currentTool = currentTool;
@@ -858,8 +858,9 @@ function mtBridgePopoverHtml(status) {
     '<dl>' +
       '<dt>Version</dt><dd>' + esc(status.version || 'unknown') + '</dd>' +
       '<dt>Address</dt><dd>http://localhost:9999</dd>' +
-      '<dt>OTLP receiver</dt><dd>port ' + esc(String(otel.port || '')) + ' &middot; ' + counts[0] + ' traces, ' +
-        counts[1] + ' logs, ' + counts[2] + ' metrics (counted, not displayed &mdash; use the Prometheus endpoint)</dd>' +
+      '<dt>OTLP receiver</dt><dd>' + (otel.error ? 'off &mdash; ' + esc(otel.error) + '</dd>'
+        : 'port ' + esc(String(otel.port || '')) + ' &middot; ' + counts[0] + ' traces, ' +
+        counts[1] + ' logs, ' + counts[2] + ' metrics (counted, not displayed &mdash; use the Prometheus endpoint)</dd>') +
       '<dt>Log tail</dt><dd>' + (tailed
         ? esc(status.logFile) + ' &middot; ' + window.mtFmtInt(status.logLinesCount || 0) + ' lines buffered'
         : 'no file &mdash; <button type="button" class="btn btn-ghost btn-xs" onclick="window.mtCloseBridgePopover(); window.navigate(\'telemetry-monitor\', null)">set one in Metrics &amp; Telemetry</button>') +

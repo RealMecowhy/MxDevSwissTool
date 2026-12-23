@@ -455,7 +455,7 @@ const TOOLS_HELP = {
       <p>To have the Mendix app generate this data, it needs proper configuration:</p>
       <ol>
         <li><strong>Local Diagnostics (Agent Mode):</strong> Start the bridge (<code>Start-MxDevSwissTool.bat</code>, or <code>npm start</code> from the tool folder). It proxies the app's Prometheus metrics, receives OpenTelemetry traces and logs, and connects to the PostgreSQL database (the database metrics part requires the optional <code>pg</code> module: run <code>npm install pg</code> once in the tool directory). The <strong>PostgreSQL Stats</strong> tab uses the same <em>Live database</em> connection as the Query Extractor, Index Advisor, Architecture and Data Factory &mdash; connected in one, it is filled in everywhere; a successful <strong>Connect</strong> loads the stats straight away.</li>
-        <li><strong>Live log tail:</strong> enter the path of a Mendix <strong>log file</strong> in <em>Log file to tail live</em> before connecting &mdash; an on-premises runtime log, a file log subscriber, or a log copied from a server. A local run in Studio Pro writes its log to the Console, not to a file (none of the 13 local projects we checked had one), so there is nothing to tail there: use the OpenTelemetry logs, or export the Console and open it in the Log Viewer.</li>
+        <li><strong>Live log tail:</strong> enter the path of a Mendix <strong>log file</strong> in <em>Log file to tail live</em> before connecting &mdash; an on-premises runtime log, a file log subscriber, or a log copied from a server. A line shows up once it is written to its end. A local run in Studio Pro writes its log to the Console, not to a file (none of the 13 local projects we checked had one), so there is nothing to tail there: use the OpenTelemetry logs, or export the Console and open it in the Log Viewer.</li>
         <li><strong>Enable OpenTelemetry (Mendix 11.12+):</strong> In Mendix Studio Pro, go to <em>Settings</em> → <em>Configurations</em> → <em>Edit</em>. In the <strong>OpenTelemetry</strong> tab, select:
           <ul>
             <li><strong>Enable OpenTelemetry:</strong> Yes</li>
@@ -463,7 +463,7 @@ const TOOLS_HELP = {
             <li><strong>Service Name:</strong> e.g., <code>MendixApp</code></li>
             <li><strong>Enable Traces & Logs:</strong> Yes / Yes</li>
           </ul>
-          No Extra JVM parameters are required! (The Agent natively supports both binary Protobuf and JSON OTLP formats). Metrics sent over OTLP are only counted &mdash; the dashboard takes its metrics from the Prometheus endpoint below.
+          Port 4318 can have one receiver only. If another program holds it, the bridge runs without this part and says so under <strong>Bridge online</strong>; close that program and restart the bridge. No Extra JVM parameters are required! (The Agent natively supports both binary Protobuf and JSON OTLP formats). Metrics sent over OTLP are only counted &mdash; the dashboard takes its metrics from the Prometheus endpoint below.
         </li>
         <li><strong>Enable Metrics in Mendix (Prometheus):</strong> In Mendix Studio Pro, go to <em>Settings</em> → <em>Configurations</em> → add Custom Setting:
           <br>Key: <code>Metrics.Registries</code>, Value: <code>[{"type": "prometheus", "settings": {"step": "10s"}}]</code>.

@@ -14,6 +14,41 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## v1.79.0 — 2026-12-23
+
+**The update and the local bridge no longer get stuck.** Fixes only.
+
+If the tool sits in a folder with a letter such as "ł" in its path, install this
+version by hand once: the update to it is still done by the old version.
+
+### Fixed
+
+- **Update: works in any folder.** With a letter outside ASCII in the path
+  (`C:\Users\Mikołaj`) nothing was copied, and the bridge did not start again.
+- **Update: a file in use no longer blocks it.** The copy waited for that file
+  practically forever and left a mix of two versions. A file that is in use is
+  now named before anything changes. If the copy still fails, the old version is
+  put back and started, and the dialog says that the update was not applied.
+- **Update: the bridge no longer deletes its own download.** It clears the update
+  folder 10 seconds after the start, also when an update was already running.
+- **Launcher: a download of Node.js that was cut off is not used.** It was picked
+  at every start and never ran. The download is now checked against the checksum
+  from nodejs.org, and a damaged copy is reported.
+- **Developer Studio: finds a running app with "ł" or an apostrophe in its path.**
+  A folder that does not exist is an error now, not a project without data.
+- **REST Load Tester: a continuous run can always be stopped.** A header with
+  "ł" in it, a space in a header name or a password in the URL froze the whole
+  bridge. Such a request is refused before the start, with the reason.
+- **Security Matrix: no longer runs forever** when the project is being saved or
+  Node.js is older than 22.5.
+- **Live log tail: a line written in two portions is one line,** and a letter
+  such as "ł" is not cut in half. The tail also works on a drive that sends no
+  change notifications.
+- **The bridge starts when port 4318 is taken.** Only the OpenTelemetry receiver
+  stays off, and "Bridge online" says so.
+
+---
+
 ## v1.78.0 — 2026-12-23
 
 **The formatters change the layout and nothing else.** Fixes only. Formatted

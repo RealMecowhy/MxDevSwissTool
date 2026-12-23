@@ -19,6 +19,7 @@ const path = require('path');
 const { exec } = require('child_process');
 const crypto = require('crypto');
 const updateVerify = require('./lib/update-verify');
+const updateScript = require('./lib/update-script');
 const livedb = require('./livedb');
 const modelDeployment = require('./model-deployment');
 const mprReader = require('./mpr-reader');
@@ -28,6 +29,7 @@ const mxTool = require('./mx-tool');
 const perfSession = require('./perf-session');
 const { compareVersions } = require('./lib/version');
 const logTail = require('./lib/log-tail');
+const { deploymentPathOf } = require('./lib/runtime-process');
 
 // 'pg' is optional: loaded on demand so the bridge starts without npm install.
 function loadPgClient() {
@@ -126,6 +128,7 @@ let logPollPath = ''; // path currently registered with fs.watchFile (poll safet
 let logReiniting = false; // guard: a rotation burst must not stack re-inits
 let logReadInFlight = false; // guard: only one async delta read at a time
 let logReadAgain = false;    // a trigger fired mid-read — re-check once on completion
+let logFlushTimer = null;    // shows a last line that never got its line end
 
 // =========================================================================
 // OPENTELEMETRY RECEIVER (OTLP HTTP JSON)
@@ -136,6 +139,7 @@ let otelLogBuffer = [];
 let otelTracesCount = 0;
 let otelLogsCount = 0;
 let otelMetricsCount = 0;
+let otlpError = null; // why the receiver is not listening, or null
 
 // Mock Server State
 let mockConfig = { status: '200 OK', payload: '{"status":"ok"}', delay: 200, chaos: false };
@@ -156,8 +160,10 @@ let updateInProgress = false;
 
 // Leftovers from a previous auto-update (downloaded zip, extracted package,
 // the updater script itself). Delayed so a still-exiting updater .bat keeps
-// its file handle until it is done.
+// its file handle until it is done. Not while an update runs: the update dialog
+// opens right after the start, so its download is often in that folder by now.
 setTimeout(() => {
+  if (updateInProgress) return;
   try { fs.rmSync(UPDATE_DIR, { recursive: true, force: true }); } catch (e) {}
 }, 10000);
 
@@ -246,14 +252,16 @@ async function assertExtractedInside(destDir) {
   await walk(root);
 }
 
-async function extractZip(zipPath, destDir) {
+// Unpacks UPDATE_DIR/update.zip into UPDATE_DIR/package. The names are relative:
+// a full path with an apostrophe in it would end the PowerShell string early.
+async function extractZip() {
   // Windows 10+ ships bsdtar, which understands ZIP; PowerShell is the fallback.
   try {
-    await execAsync(`tar -xf "${zipPath}" -C "${destDir}"`);
+    await execAsync('tar -xf update.zip -C package', { cwd: UPDATE_DIR });
   } catch (e) {
-    await execAsync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -Force -LiteralPath '${zipPath}' -DestinationPath '${destDir}'"`);
+    await execAsync('powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -Force -LiteralPath update.zip -DestinationPath package"', { cwd: UPDATE_DIR });
   }
-  await assertExtractedInside(destDir);
+  await assertExtractedInside(path.join(UPDATE_DIR, 'package'));
 }
 
 async function applyUpdate() {
@@ -296,7 +304,7 @@ async function applyUpdate() {
   console.log('[Bridge Update] Package signature verified.');
 
   console.log('[Bridge Update] Extracting package...');
-  await extractZip(zipPath, pkgDir);
+  await extractZip();
 
   // Sanity check before touching the live install
   ['server/mendix-observability-bridge.js', 'public/index.html', 'package.json'].forEach(rel => {
@@ -306,62 +314,27 @@ async function applyUpdate() {
   });
 
   // The release package contains no runtime/ folder and no .bridge-token, so
-  // the copy below can never touch the portable Node.js or local user files.
+  // the copy can never touch the portable Node.js or local user files.
   // User presets/favorites live in the browser's localStorage and are not
   // part of the file tree at all.
-  // Delays use `ping` instead of `timeout`: timeout exits immediately when the
-  // console has no usable stdin (which is how this script gets launched), and
-  // that would let the new bridge start while the old one still holds the port.
-  const oldWindowPid = await findLauncherWindowPid();
-  const batPath = path.join(UPDATE_DIR, 'apply-update.bat');
-  const bat = [
-    '@echo off',
-    'title MxDev Swiss Tool Updater',
-    'color 0B',
-    'echo ==============================================================',
-    `echo   MxDev Swiss Tool - updating v${CURRENT_VERSION} to v${info.latestVersion}`,
-    'echo ==============================================================',
-    'echo Waiting for the old bridge to stop...',
-    'set WAIT_COUNT=0',
-    ':wait_port',
-    'ping -n 2 127.0.0.1 >nul',
-    `netstat -aon | find ":${PORT} " | find "LISTENING" >nul`,
-    'if errorlevel 1 goto :port_free',
-    'set /a WAIT_COUNT+=1',
-    'if %WAIT_COUNT% lss 30 goto :wait_port',
-    ':port_free',
-    'echo Copying new files...',
-    `robocopy "${pkgDir}" "${APP_ROOT}" /E /NFL /NDL /NJH /NJS >nul`,
-    'if errorlevel 8 goto :copy_failed',
-    'echo Closing the old bridge window...',
-    // The IMAGENAME filter matters: by now that window may have closed by
-    // itself, and Windows could have handed its PID to an unrelated process.
-    oldWindowPid ? `taskkill /f /fi "PID eq ${oldWindowPid}" /fi "IMAGENAME eq cmd.exe" >nul 2>&1`
-                 : 'rem This bridge was not started by the launcher - no window of ours to close.',
-    'echo Starting the updated bridge...',
-    `cd /d "${APP_ROOT}"`,
-    // /c (not /k) so the window closes on its own when the bridge shuts down
-    // for the next update; `|| pause` keeps it visible if the bridge crashes.
-    `start "Mendix Observability Agent" cmd /c ""${process.execPath}" server\\mendix-observability-bridge.js || pause"`,
-    'echo.',
-    `echo Update to v${info.latestVersion} complete. This window will close in a few seconds.`,
-    'ping -n 6 127.0.0.1 >nul',
-    'exit',
-    ':copy_failed',
-    'echo.',
-    'echo [!] Copying files failed (robocopy error). The tool was NOT updated.',
-    `echo     You can update manually: download the ZIP from`,
-    `echo     https://github.com/${UPDATE_REPO}/releases`,
-    'echo     and unpack it over this folder.',
-    'pause',
-    'exit /b 1',
-    ''
-  ].join('\r\n');
-  fs.writeFileSync(batPath, bat);
+  const backupDir = path.join(UPDATE_DIR, 'backup');
+  updateScript.backupReplacedFiles(pkgDir, APP_ROOT, backupDir);
+  const bat = updateScript.buildUpdateScript({
+    currentVersion: CURRENT_VERSION,
+    latestVersion: info.latestVersion,
+    port: PORT,
+    repo: UPDATE_REPO,
+    oldWindowPid: await findLauncherWindowPid()
+  });
+  fs.writeFileSync(path.join(UPDATE_DIR, 'apply-update.bat'), bat);
 
   console.log('[Bridge Update] Launching updater and shutting down so files can be replaced...');
   // windowsHide:false so the updater console is visible to the user
-  exec(`start "MxDev Swiss Tool Updater" cmd /c "${batPath}"`, { cwd: APP_ROOT, windowsHide: false });
+  exec('start "MxDev Swiss Tool Updater" cmd /c .update\\apply-update.bat', {
+    cwd: APP_ROOT,
+    windowsHide: false,
+    env: { ...process.env, MXDEV_PKG: pkgDir, MXDEV_BACKUP: backupDir, MXDEV_APP: APP_ROOT, MXDEV_NODE: process.execPath }
+  });
   setTimeout(() => process.exit(0), 1500);
   return { started: true, currentVersion: CURRENT_VERSION, latestVersion: info.latestVersion };
 }
@@ -688,10 +661,14 @@ const otlpServer = http.createServer((req, res) => {
 // =========================================================================
 
 function initializeLogWatcher() {
+  clearTimeout(logFlushTimer);
   if (logFileWatcher) {
     logFileWatcher.close();
     logFileWatcher = null;
-    try { fs.unwatchFile(logPollPath); } catch (e) {}
+  }
+  if (logPollPath) {
+    fs.unwatchFile(logPollPath);
+    logPollPath = '';
   }
 
   if (!logFilePath) {
@@ -717,39 +694,34 @@ function initializeLogWatcher() {
   }
 
   try {
-    const stats = fs.statSync(logFilePath);
-    lastLogSize = stats.size;
-    
-    // Read the last 50 lines to populate initial buffer. `end` is inclusive, so
-    // it stops at the last byte that existed at the stat above — one further and
-    // the first character of a line appended meanwhile came back as a fragment.
-    // Lines the watcher below pushes while this read is in flight are kept: the
-    // history used to REPLACE the buffer when it finished, silently dropping a
-    // line appended right after the watch started.
-    const bufferLenAtStart = logBuffer.length;
-    const stream = lastLogSize > 0 ? fs.createReadStream(logFilePath, {
-      start: Math.max(0, lastLogSize - 15000), // grab roughly the last 15KB
-      end: lastLogSize - 1
-    }) : null;
+    const size = fs.statSync(logFilePath).size;
 
-    let data = '';
-    if (stream) stream.on('data', chunk => data += chunk);
-    if (stream) stream.on('end', () => {
-      const lines = data.split(/\r?\n/).filter(Boolean);
-      const arrivedMeanwhile = logBuffer.slice(bufferLenAtStart);
-      logBuffer = lines.slice(-200).map(line => ({
-        timestamp: Date.now(),
-        text: line
-      })).concat(arrivedMeanwhile);
-      console.log(`[Bridge] Initialized log buffer with ${lines.slice(-200).length} historical lines.`);
-    });
+    // Fill the buffer with the last lines of roughly the last 15 KB. The read
+    // starts in the middle of a line more often than not; that piece is left out.
+    const start = Math.max(0, size - 15000);
+    const tail = Buffer.alloc(size - start);
+    const fd = fs.openSync(logFilePath, 'r');
+    let got;
+    try { got = fs.readSync(fd, tail, 0, tail.length, start); } finally { fs.closeSync(fd); }
+    const from = start > 0 ? tail.indexOf(10) + 1 : 0;
+    const history = logTail.takeWholeLines(tail.subarray(from, got));
+    logBuffer = history.lines.slice(-200).map(line => ({ timestamp: Date.now(), text: line }));
+    lastLogSize = start + from + history.bytes;
+    if (lastLogSize < size) flushLogLineLater(size);
+    console.log(`[Bridge] Initialized log buffer with ${logBuffer.length} historical lines.`);
 
-    // Set up file change listener
-    logFileWatcher = fs.watch(logFilePath, (event) => {
-      if (event === 'change') {
-        readNewLogLines();
-      }
-    });
+    // Set up file change listener. Where it is not available (some network
+    // drives) the poll below does the work on its own.
+    try {
+      logFileWatcher = fs.watch(logFilePath, (event) => {
+        if (event === 'change') {
+          readNewLogLines();
+        }
+      });
+      logFileWatcher.on('error', e => console.warn(`[Bridge] File notifications stopped, polling instead: ${e.message}`));
+    } catch (e) {
+      console.warn(`[Bridge] No file notifications for this log, polling instead: ${e.message}`);
+    }
 
     // fs.watch can go silent after a rotation, on network drives, or with
     // replace-on-save editors. A low-frequency stat poll is the safety net —
@@ -766,7 +738,15 @@ function initializeLogWatcher() {
   }
 }
 
-function readNewLogLines() {
+// A writer may put a line on disk in two portions, so a line counts once its
+// line end is there. A last line without one is shown after a second of silence.
+function flushLogLineLater(size) {
+  clearTimeout(logFlushTimer);
+  logFlushTimer = setTimeout(() => readNewLogLines(size), 1000);
+}
+
+// `flushAt`: the file size at which the unfinished last line is taken as it is.
+function readNewLogLines(flushAt) {
   if (!logFilePath || !fs.existsSync(logFilePath)) return;
 
   try {
@@ -817,17 +797,17 @@ function readNewLogLines() {
       }
     };
 
-    let data = '';
-    stream.on('data', chunk => data += chunk);
+    const chunks = [];
+    stream.on('data', chunk => chunks.push(chunk));
     stream.on('error', e => {
       console.error(`[Bridge] Error reading new log lines: ${e.message}`);
       // Do NOT advance lastLogSize — a mid-read error must not skip unread bytes.
       finishRead();
     });
     stream.on('end', () => {
-      const newLines = data.split(/\r?\n/).filter(Boolean);
+      const read = logTail.takeWholeLines(Buffer.concat(chunks), flushAt === newSize);
       const ts = Date.now();
-      newLines.forEach(line => {
+      read.lines.forEach(line => {
         logBuffer.push({ timestamp: ts, text: line });
       });
 
@@ -837,8 +817,9 @@ function readNewLogLines() {
       }
 
       // Advance the cursor only after a successful read — a mid-read error must
-      // not skip past unread bytes.
-      lastLogSize = newSize;
+      // not skip past unread bytes. An unfinished last line stays unread.
+      lastLogSize = range.start + read.bytes;
+      if (lastLogSize < newSize) flushLogLineLater(newSize);
       finishRead();
     });
   } catch (e) {
@@ -1213,6 +1194,7 @@ function handleRequest(req, res) {
       logLinesCount: logBuffer.length,
       otel: {
         port: OTLP_PORT,
+        error: otlpError,
         tracesReceived: otelTracesCount,
         logsReceived: otelLogsCount,
         metricsReceived: otelMetricsCount
@@ -1275,6 +1257,7 @@ function handleRequest(req, res) {
         try {
           const payload = JSON.parse(rawBody.toString('utf8'));
           if (!payload.projectRoot) throw new Error("Missing projectRoot");
+          if (!fs.existsSync(payload.projectRoot)) throw new Error(`No such folder: ${payload.projectRoot}`);
           const deploymentPath = path.join(payload.projectRoot, 'deployment');
           const metadataPath = path.join(deploymentPath, 'model', 'metadata.json');
 
@@ -1292,23 +1275,6 @@ function handleRequest(req, res) {
       return;
     }
 
-    const extractDeploymentPath = (cmdLine) => {
-      if (!cmdLine) return null;
-      
-      // Match runtimelauncher.jar followed by the deployment path argument
-      const match = cmdLine.match(/runtimelauncher\.jar["']?\s+["']?([^"']+)["']?/i);
-      if (match && match[1]) {
-        return match[1];
-      }
-      
-      // Fallback: look for \deployment directly
-      const fallback = cmdLine.match(/["']?([^"']+\\deployment)["']?/i);
-      if (fallback && fallback[1]) {
-        return fallback[1];
-      }
-      return null;
-    };
-
     if (detectCache.data && Date.now() - detectCache.at < DETECT_CACHE_MS) {
       return sendJson(req, res, detectCache.data);
     }
@@ -1317,7 +1283,9 @@ function handleRequest(req, res) {
       sendJson(req, res, data);
     };
 
-    const cmd = `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='javaw.exe'\\" | Select-Object -ExpandProperty CommandLine"`;
+    // PowerShell writes to a pipe in the console code page (852 on a Polish
+    // Windows) unless told otherwise, and "Mikołaj" arrived as "Miko\uFFFDaj".
+    const cmd = `powershell -NoProfile -Command "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \\"Name='javaw.exe'\\" | Select-Object -ExpandProperty CommandLine"`;
     exec(cmd, { maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         return sendJson(req, res, { success: false, reason: `Failed to query running processes: ${error.message}` });
@@ -1328,8 +1296,8 @@ function handleRequest(req, res) {
       
       for (const line of lines) {
         if (line.includes('runtimelauncher.jar')) {
-          const deploymentPath = extractDeploymentPath(line);
-          if (deploymentPath && !projects.find(p => p.deploymentPath === deploymentPath)) {
+          const deploymentPath = deploymentPathOf(line);
+          if (deploymentPath && fs.existsSync(deploymentPath) && !projects.find(p => p.deploymentPath === deploymentPath)) {
             const metadataPath = path.join(deploymentPath, 'model', 'metadata.json');
             let metadata = null;
             let config = null;
@@ -2095,7 +2063,7 @@ initializeLogWatcher();
 // A listen() failure arrives as an 'error' event, not an exception — without a
 // listener Node turns it into an unhandled error and kills the process with a
 // raw stack trace. The common cause is an orphaned bridge from a previous run
-// (or another OTEL collector on 4318), and the symptom the user actually sees is
+// and the symptom the user actually sees is
 // the UI stuck on "Bridge Offline" with nothing explaining why.
 function listenFailed(label, port, err) {
   if (err && err.code === 'EADDRINUSE') {
@@ -2113,7 +2081,12 @@ function listenFailed(label, port, err) {
 }
 
 server.on('error', (err) => listenFailed('HTTP bridge', PORT, err));
-otlpServer.on('error', (err) => listenFailed('OTLP collector', OTLP_PORT, err));
+// Port 4318 is the standard OTLP port, so another collector may well hold it. The
+// receiver is one feature of many: the bridge runs on without it and says so.
+otlpServer.on('error', (err) => {
+  otlpError = err && err.code === 'EADDRINUSE' ? `port ${OTLP_PORT} is used by another program` : String((err && err.message) || err);
+  console.warn(`[Bridge] The OpenTelemetry receiver is off: ${otlpError}. Everything else works.`);
+});
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`=========================================================================`);

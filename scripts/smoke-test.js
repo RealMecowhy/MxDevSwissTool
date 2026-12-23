@@ -429,7 +429,10 @@ setTimeout(async () => {
     const watch = await request({ path: '/logs/watch', method: 'POST', headers: tokenJson }, JSON.stringify({ path: logFile }));
     if (watch.status !== 200) return fail('/logs/watch must accept an existing .log file', 'status=' + watch.status + ' body=' + watch.body);
     const since = Date.now() - 1;
-    fs.appendFileSync(logFile, '2026-09-22 10:00:01.000 ERROR - Core: smoke-tail-marker\n');
+    // In two portions, the way a busy writer leaves it: still one line.
+    fs.appendFileSync(logFile, '2026-09-22 10:00:01.000 ERROR - Core: smoke-');
+    await new Promise(r => setTimeout(r, 300));
+    fs.appendFileSync(logFile, 'tail-marker\n');
     let tailed = false;
     for (let i = 0; i < 20 && !tailed; i++) {
       await new Promise(r => setTimeout(r, 250));

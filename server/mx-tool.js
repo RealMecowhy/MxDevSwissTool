@@ -465,7 +465,7 @@ async function mxReadMprVersion(mprPath, installations) {
     const text = await fsp.readFile(outFile, 'utf8');
     const m = text.match(VERSION_LOOSE_RE);
     if (m) return { version: m[0], source: 'show-version' };
-    throw new Error('mx show-version produced no version string.');
+    throw new Error('The Mendix version of the project could not be read. If Studio Pro is saving it right now, try again in a moment.');
   } finally {
     fsp.unlink(outFile).catch(() => {});
   }
@@ -537,6 +537,10 @@ function mxRun(mxPath, args, opts) {
       out.on('error', (e) => finish(reject, e));
       child.stdout.pipe(out);
     }
+    // pipe() ends the file with stdout, which can be before the process closes,
+    // so this has to listen from the start: a 'close' waited for later may
+    // already have happened, and the job then never finished.
+    const outClosed = out ? new Promise(r => out.on('close', r)) : Promise.resolve();
 
     child.stdout.on('data', (buf) => {
       stdoutBytes += buf.length;
@@ -550,15 +554,13 @@ function mxRun(mxPath, args, opts) {
     });
     child.on('error', (e) => finish(reject, e));
     child.on('close', (code, signal) => {
-      const done = () => finish(resolve, {
+      outClosed.then(() => finish(resolve, {
         code: code,
         signal: signal,
         killed: !!child.killed || signal === 'SIGKILL' || signal === 'SIGTERM',
         stderr: stderr,
         stdoutBytes: stdoutBytes
-      });
-      if (out) { out.end(); out.on('close', done); }
-      else done();
+      }));
     });
   });
 }
