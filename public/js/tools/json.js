@@ -4,6 +4,96 @@ let jsonLastParsed = null;
 let jsonPathElements = new Map();
 let jsonFindResults = [];
 let jsonFindIndex = -1;
+// Copy hands over what the output pane shows: the minified text after Minify.
+let jsonShowsMinified = false;
+
+// ── reading without loss ────────────────────────────────────────────────────
+// JSON.parse() is used to validate, never as the source of the output: it rounds
+// numbers a double cannot hold (17732923532771331 → …332), turns 1.10 into 1.1,
+// keeps only the last of two equal keys and moves keys like "10" to the front.
+// The output is built from the tokens of the input instead.
+function jsonTokens(raw) {
+  JSON.parse(raw);
+  return raw.match(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g);
+}
+// A document as text, laid out like JSON.stringify(value, null, 2) or on one
+// line. Throws on JSON that does not parse. Shared with the HAR Analyzer and the
+// REST & WS Extractor.
+function jsonDocText(raw, minify) {
+  const tokens = jsonTokens(raw);
+  const out = [];
+  let depth = 0;
+  const nl = function () { return minify ? '' : '\n' + '  '.repeat(depth); };
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k];
+    if (t === '{' || t === '[') {
+      if (tokens[k + 1] === '}' || tokens[k + 1] === ']') { out.push(t, tokens[++k]); continue; }
+      depth++;
+      out.push(t, nl());
+    } else if (t === '}' || t === ']') {
+      depth--;
+      out.push(nl(), t);
+    } else if (t === ',') {
+      out.push(t, nl());
+    } else if (t === ':') {
+      out.push(minify ? ':' : ': ');
+    } else {
+      out.push(t[0] === '"' && t.indexOf('\\') !== -1 ? JSON.stringify(JSON.parse(t)) : t);
+    }
+  }
+  return out.join('');
+}
+// A document as nodes for the tree and for Find: {type:'object', entries:[[key,
+// node]…]}, {type:'array', items}, {type:'string', value}, and {type:'number' |
+// 'boolean' | 'null', value} with the value as written. `duplicates` collects
+// the path of every key an object repeats.
+function jsonParseNodes(raw) {
+  const tokens = jsonTokens(raw);
+  const duplicates = [];
+  const path = [];
+  let k = 0;
+  function read() {
+    const t = tokens[k++];
+    if (t === '{') {
+      const entries = [], seen = new Set();
+      while (tokens[k] !== '}') {
+        const key = JSON.parse(tokens[k]);
+        k += 2;
+        path.push(key);
+        if (seen.has(key)) duplicates.push(path.reduce(jsonPathStep, '$'));
+        seen.add(key);
+        entries.push([key, read()]);
+        path.pop();
+        if (tokens[k] === ',') k++;
+      }
+      k++;
+      return { type: 'object', entries: entries };
+    }
+    if (t === '[') {
+      const items = [];
+      while (tokens[k] !== ']') {
+        path.push(items.length);
+        items.push(read());
+        path.pop();
+        if (tokens[k] === ',') k++;
+      }
+      k++;
+      return { type: 'array', items: items };
+    }
+    if (t[0] === '"') return { type: 'string', value: JSON.parse(t) };
+    return { type: t === 'null' ? 'null' : (t === 'true' || t === 'false' ? 'boolean' : 'number'), value: t };
+  }
+  return { root: read(), duplicates: duplicates };
+}
+function jsonPathStep(path, key) {
+  return typeof key === 'number' ? path + '[' + key + ']' : jsonPathSegment(path, key);
+}
+function jsonDuplicatesBadge(duplicates) {
+  if (!duplicates.length) return '';
+  const shown = duplicates.slice(0, 10).join(', ') + (duplicates.length > 10 ? ', …' : '');
+  return ' <span class="badge badge-warning" title="' + escHtml('Repeated: ' + shown + '. Most parsers keep only the last value.') + '">' +
+    (duplicates.length === 1 ? 'Duplicate key' : duplicates.length + ' duplicate keys') + '</span>';
+}
 
 function jsonResetInteractiveState() {
   jsonLastParsed = null;
@@ -21,14 +111,15 @@ function jsonResetInteractiveState() {
 }
 
 function jsonFormat() {
+  jsonShowsMinified = false;
   const raw = document.getElementById('json-input').value.trim();
   if (!raw) { document.getElementById('json-tree-output').innerHTML = '<div class="empty-output">Output will appear here…</div>'; document.getElementById('json-status').innerHTML=''; jsonResetInteractiveState(); return; }
   try {
-    const parsed = JSON.parse(raw);
-    document.getElementById('json-status').innerHTML = '<span class="badge badge-success">&#10003; Valid JSON</span>';
-    document.getElementById('json-tree-output').innerHTML = renderJsonTree(parsed, 0);
+    const parsed = jsonParseNodes(raw);
+    document.getElementById('json-status').innerHTML = '<span class="badge badge-success">&#10003; Valid JSON</span>' + jsonDuplicatesBadge(parsed.duplicates);
+    document.getElementById('json-tree-output').innerHTML = renderJsonTree(parsed.root, 0);
     addJsonToggleListeners();
-    jsonLastParsed = parsed;
+    jsonLastParsed = parsed.root;
     jsonBuildPathIndex();
     const bc = document.getElementById('json-breadcrumb');
     if (bc) bc.style.display = 'none';
@@ -75,7 +166,7 @@ function jsonRevealError(pos) {
   ta.scrollTop = Math.max(0, (before * lh) - (ta.clientHeight / 2));
 }
 function jsonMinify() {
-  try { document.getElementById('json-tree-output').innerHTML = '<span class="jt-str">'+escHtml(JSON.stringify(JSON.parse(document.getElementById('json-input').value)))+'</span>'; jsonResetInteractiveState(); }
+  try { document.getElementById('json-tree-output').innerHTML = '<span class="jt-str">'+escHtml(jsonDocText(document.getElementById('json-input').value, true))+'</span>'; jsonResetInteractiveState(); jsonShowsMinified = true; }
   catch(e) { document.getElementById('json-tree-output').innerHTML = '<div class="jt-error">'+escHtml(e.message)+'</div>'; jsonResetInteractiveState(); }
 }
 // JSON path segment, jQuery/jsonpath-style: $.orders[0].customer.name (bracket form for keys that aren't bare identifiers)
@@ -83,15 +174,17 @@ function jsonPathSegment(path, key) {
   if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)) return path + '.' + key;
   return path + '["' + key.replace(/\\/g,'\\\\').replace(/"/g,'\\"') + '"]';
 }
-function renderJsonTree(val, depth, path) {
+// `node` comes from jsonParseNodes.
+function renderJsonTree(node, depth, path) {
   path = path === undefined ? '$' : path;
   const i = '  '.repeat(depth), ni = '  '.repeat(depth+1);
   const pAttr = ' data-path="'+escHtml(path)+'"';
-  if (val===null) return '<span class="jt-null"'+pAttr+'>null</span>';
-  if (typeof val==='boolean') return '<span class="jt-bool"'+pAttr+'>'+val+'</span>';
-  if (typeof val==='number') return '<span class="jt-num"'+pAttr+'>'+val+'</span>';
-  if (typeof val==='string') return '<span class="jt-str"'+pAttr+'>"'+escHtml(val)+'"</span>';
-  if (Array.isArray(val)) {
+  if (node.type==='null') return '<span class="jt-null"'+pAttr+'>null</span>';
+  if (node.type==='boolean') return '<span class="jt-bool"'+pAttr+'>'+node.value+'</span>';
+  if (node.type==='number') return '<span class="jt-num"'+pAttr+'>'+node.value+'</span>';
+  if (node.type==='string') return '<span class="jt-str"'+pAttr+'>"'+escHtml(node.value)+'"</span>';
+  if (node.type==='array') {
+    const val = node.items;
     if (!val.length) return '<span class="jt-null"'+pAttr+'>[]</span>';
     const id='jtn'+Math.random().toString(36).slice(2);
     return '<span class="jt-node"'+pAttr+'><span class="jt-collapse" data-target="'+id+'">▼</span>'+jsonBrace(id,'[') +
@@ -100,19 +193,16 @@ function renderJsonTree(val, depth, path) {
       val.map((v,idx)=>ni+renderJsonTree(v,depth+1,path+'['+idx+']')+(idx<val.length-1?',':'')).join('\n') +
       '\n' + i + jsonBrace(id,']')+'</span></span>';
   }
-  if (typeof val==='object') {
-    const keys=Object.keys(val); if (!keys.length) return '<span class="jt-null"'+pAttr+'>{}</span>';
-    const id='jtn'+Math.random().toString(36).slice(2);
-    return '<span class="jt-node"'+pAttr+'><span class="jt-collapse" data-target="'+id+'">▼</span>'+jsonBrace(id,'{') +
-      '<span id="'+id+'-placeholder" class="jt-placeholder" style="display:none">... '+jsonBrace(id,'}')+'</span>' +
-      '<span id="'+id+'" class="jt-children">\n' +
-      keys.map((k,idx)=>{
-        const childPath = jsonPathSegment(path, k);
-        return ni+'<span class="jt-key" data-path="'+escHtml(childPath)+'">"'+escHtml(k)+'"</span>: '+renderJsonTree(val[k],depth+1,childPath)+(idx<keys.length-1?',':'');
-      }).join('\n') +
-      '\n' + i + jsonBrace(id,'}')+'</span></span>';
-  }
-  return String(val);
+  const entries=node.entries; if (!entries.length) return '<span class="jt-null"'+pAttr+'>{}</span>';
+  const id='jtn'+Math.random().toString(36).slice(2);
+  return '<span class="jt-node"'+pAttr+'><span class="jt-collapse" data-target="'+id+'">▼</span>'+jsonBrace(id,'{') +
+    '<span id="'+id+'-placeholder" class="jt-placeholder" style="display:none">... '+jsonBrace(id,'}')+'</span>' +
+    '<span id="'+id+'" class="jt-children">\n' +
+    entries.map(([k,child],idx)=>{
+      const childPath = jsonPathSegment(path, k);
+      return ni+'<span class="jt-key" data-path="'+escHtml(childPath)+'">"'+escHtml(k)+'"</span>: '+renderJsonTree(child,depth+1,childPath)+(idx<entries.length-1?',':'');
+    }).join('\n') +
+    '\n' + i + jsonBrace(id,'}')+'</span></span>';
 }
 // A bracket span tagged with its node id so the opening `{`/`[` and its matching
 // closing `}`/`]` (and the collapsed-placeholder copy) share a hover group —
@@ -139,8 +229,7 @@ function jsonCopyOutput() {
   try {
     const raw = document.getElementById('json-input').value.trim();
     if (raw) {
-      const parsed = JSON.parse(raw);
-      copyToClipboard(JSON.stringify(parsed, null, 2));
+      copyToClipboard(jsonDocText(raw, jsonShowsMinified));
       return;
     }
   } catch(e) {}
@@ -190,22 +279,22 @@ function jsonBuildPathIndex() {
   });
 }
 // Pure: collects every path whose key name or leaf value contains `query` (case-insensitive). No DOM.
-function jsonFindMatches(val, query, path) {
+// `node` comes from jsonParseNodes.
+function jsonFindMatches(node, query, path) {
   path = path === undefined ? '$' : path;
   const q = String(query).toLowerCase();
   if (!q) return [];
   let results = [];
-  if (Array.isArray(val)) {
-    val.forEach((v, idx) => { results = results.concat(jsonFindMatches(v, query, path+'['+idx+']')); });
-  } else if (val !== null && typeof val === 'object') {
-    Object.keys(val).forEach(k => {
+  if (node.type === 'array') {
+    node.items.forEach((v, idx) => { results = results.concat(jsonFindMatches(v, query, path+'['+idx+']')); });
+  } else if (node.type === 'object') {
+    node.entries.forEach(([k, child]) => {
       const childPath = jsonPathSegment(path, k);
       if (k.toLowerCase().indexOf(q) !== -1) results.push(childPath);
-      results = results.concat(jsonFindMatches(val[k], query, childPath));
+      results = results.concat(jsonFindMatches(child, query, childPath));
     });
-  } else {
-    const s = val === null ? 'null' : String(val);
-    if (s.toLowerCase().indexOf(q) !== -1) results.push(path);
+  } else if (node.value.toLowerCase().indexOf(q) !== -1) {
+    results.push(path);
   }
   return results;
 }
@@ -254,6 +343,8 @@ function jsonFindNav(delta) {
 // --- AUTO-GENERATED ESM EXPORTS ---
 window.jsonFormat = jsonFormat;
 window.jsonMinify = jsonMinify;
+window.jsonDocText = jsonDocText;
+window.jsonParseNodes = jsonParseNodes;
 window.renderJsonTree = renderJsonTree;
 window.jsonPathSegment = jsonPathSegment;
 window.jsonFindMatches = jsonFindMatches;

@@ -27,9 +27,7 @@ function sqlFormat() {
   fvRender('sql-output', sqlHighlight(prettifySQL(raw)));
 }
 function sqlMinify() {
-  const masked = sqeMask(document.getElementById('sql-input').value);
-  const collapsed = masked.masked.replace(/\s+/g, ' ').trim();
-  document.getElementById('sql-output').textContent = sqeUnmask(collapsed, masked.tokens);
+  document.getElementById('sql-output').textContent = sqeMinify(document.getElementById('sql-input').value);
 }
 function prettifySQL(sql) {
   return sqePrettify(sql, {
@@ -50,8 +48,7 @@ function prettifySQL(sql) {
 function sqlAnalyzeInQI() {
   const raw = document.getElementById('sql-input').value;
   if (!raw.trim()) { window.mtToast('Paste a SQL query first.', 'warning'); return; }
-  const query = raw.trim().replace(/;\s*$/, '') + ';';
-  const explainSql = 'EXPLAIN ANALYZE\n' + query;
+  const explainSql = 'EXPLAIN ANALYZE\n' + sqeTerminate(raw);
   copyToClipboard(explainSql);
   if (window.navigateWithReturn) window.navigateWithReturn('query-intelligence');
   const tabBtn = document.querySelector('#panel-query-intelligence .tab[data-help-key="query-intelligence-explain"]');

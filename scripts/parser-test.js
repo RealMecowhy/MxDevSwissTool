@@ -3597,6 +3597,55 @@ ok('prettify: OR inside a grouped condition does not start its own line',
 ok('prettify: the grouped condition stays intact on the AND line',
   sqePrettyGrouped.indexOf('AND (b = 2 OR c = 3)') !== -1);
 
+// ── formatting may move whitespace and keyword case, nothing else ──
+const sqeFmt = function (sql) { return global.sqePrettify(sql, sqePrettyOpts); };
+eq('prettify: two CTEs on one line are both laid out', sqeFmt('WITH a AS (SELECT 1), b AS (SELECT 2) SELECT x FROM a, b'),
+  'WITH a AS (\n  SELECT\n    1\n), b AS (\n  SELECT\n    2\n)\nSELECT\n  x\nFROM a, b');
+eq('prettify: a trailing -- comment ends its line and stays with its column',
+  sqeFmt('SELECT a, -- first\n b,\n c -- third\n, d\nFROM t -- tab\nWHERE x IN (1, -- one\n 2)'),
+  'SELECT\n  a, -- first\n  b,\n  c, -- third\n  d\nFROM t -- tab\nWHERE x IN (1, -- one\n  2)');
+eq('prettify: a -- comment on its own line stays above its column', sqeFmt('SELECT a,\n -- why b\n b FROM t'), 'SELECT\n  a,\n  -- why b\n  b\nFROM t');
+eq('prettify: comments above the query keep their lines', sqeFmt('-- one\n-- two\nSELECT a FROM t'), '-- one\n-- two\nSELECT\n  a\nFROM t');
+eq('prettify: a subquery behind a comment is still laid out', sqeFmt('SELECT a FROM ( -- why\n SELECT b FROM u) x'),
+  'SELECT\n  a\nFROM (\n  -- why\n  SELECT\n    b\n  FROM u\n) x');
+eq('prettify: a column or table named like a keyword is one name', global.sqePrettify('select o.limit, o.end from sales$limit o',
+  { breakKeywords: ['SELECT', 'FROM', 'LIMIT'], inlineKeywords: ['END'], listKeywords: ['SELECT'] }), 'SELECT\n  o.limit,\n  o.end\nFROM sales$limit o');
+eq('prettify: a stray comma is shown, not repaired', sqeFmt('SELECT a,, b, FROM t'), 'SELECT\n  a,\n  ,\n  b,\nFROM t');
+{
+  // Everything that must survive: code without whitespace, literals, comments.
+  const content = function (sql) {
+    const m = global.sqeMask(sql), strings = [], comments = [];
+    const code = m.masked.replace(/\0(\d+)\0/g, function (_, i) {
+      const t = m.tokens[i];
+      if (t.type === 'comment') { comments.push(t.raw.trim()); return ' '; }
+      strings.push(t.raw);
+      return ' S ';
+    });
+    return JSON.stringify([code.toLowerCase().match(/[\w.$]+|\S/g), strings, comments]);
+  };
+  const bits = ['a', 'b.set', "'it''s -- x'", '"order by"', '(SELECT 1)', '( -- why\n SELECT 1, 2)', '-- note, one\n', '/* b, c */', ',', ',', 'SELECT', 'FROM t',
+    'WHERE', 'AND', 'GROUP BY', '(', ')', '=', '--\n'];
+  let seed = 7, lost = '';
+  const rnd = function (n) { // mulberry32
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  // A comma moves in front of a comment, never across code: compared without commas.
+  const noCommas = function (s) { return s.replace(/",",/g, ''); };
+  for (let k = 0; k < 3000 && !lost; k++) {
+    let sql = '';
+    for (let n = 3 + rnd(15); n > 0; n--) sql += bits[rnd(bits.length)] + (rnd(4) ? ' ' : '\n');
+    if (noCommas(content(sqeFmt(sql))) !== noCommas(content(sql))) lost = sql;
+  }
+  eq('prettify: 3000 generated queries keep every name, literal and comment', lost, '');
+}
+eq('minify: a -- comment becomes a block comment, so the rest is not commented out',
+  global.sqeMinify('SELECT a, -- first */ x\n b\nFROM t -- end'), 'SELECT a, /* first * / x */ b FROM t /* end */');
+eq('terminate: the ; goes on its own line behind a -- comment', global.sqeTerminate('SELECT 1 -- x\n'), 'SELECT 1 -- x\n;');
+eq('terminate: ...and right behind anything else', global.sqeTerminate("SELECT '--' ;\n"), "SELECT '--';");
+
 // =========================================================================
 // FORMAT VIEW — shared tokenizer / grouping (format-view.js)
 // =========================================================================
@@ -3667,6 +3716,15 @@ const mefKeywordInString = global.mefFormat("if ($Status = 'then this') then 1 e
 ok('mef: a keyword hiding inside a string literal is not treated as a break point',
   mefKeywordInString.indexOf("'then this'") !== -1 && mefKeywordInString.split('\n').filter(function (l) { return /^\s*then this/.test(l); }).length === 0);
 
+eq('mef: enumeration values, association paths and constants are one name each',
+  global.mefFormat('if $Order/Status=Sales.OrderStatus.Open then $Order/Sales.Order_Customer/Sales.Customer/Name else @Mod.Default'),
+  'if $Order/Status = Sales.OrderStatus.Open\nthen $Order/Sales.Order_Customer/Sales.Customer/Name\nelse @Mod.Default');
+eq('mef: a module named like a keyword is still a name', global.mefFormat('$x = Mod.Kind.Open'), '$x = Mod.Kind.Open');
+eq('mef: comments stay whole and a // comment ends its line', global.mefFormat('// if first\nif $a // then why\nthen /* x  y */ 1 else 2'),
+  '// if first\nif $a // then why\nthen /* x  y */ 1\nelse 2');
+eq('mef: a negative number stays one', global.mefFormat('if $x>-1 then $y*-2 else 3-1'), 'if $x > -1\nthen $y * -2\nelse 3 - 1');
+eq('mef: a text literal that spans lines keeps its spaces', global.mefFormat("'a  \n  b'+$c"), "'a  \n  b' + $c");
+
 // The glue-fix: spaces are stripped from the pasted input, and canonical
 // spacing plus line breaks must be re-inserted.
 const mefGlued = global.mefFormat("if$A/Type='x'and$B>1000.0then'Y'else'Z'");
@@ -3722,6 +3780,8 @@ ok('xpath highlight: hyphenated function name spanned whole', /<span class="ftok
 ok('xpath highlight: and coloured as a keyword', /<span class="ftok fk-kw">and<\/span>/.test(xpHl));
 const xpBrackets = (xpHl.match(/<span class="ftok fk-bracket" data-g="\d+">/g) || []);
 ok('xpath highlight: the [ ] constraint brackets are grouped', xpBrackets.length === 2);
+eq('xpath format: a variable keeps its $', global.xpathFormat("[Sales.Order_User=$currentUser and Total>-5]"), '[Sales.Order_User = $currentUser and Total > -5]');
+eq('xpath format: ...also with a path behind it', global.xpathFormat("//Sales.Order[Sales.Order_Customer=$Ctx/Sales.Ctx_Customer]"), '//Sales.Order[Sales.Order_Customer = $Ctx/Sales.Ctx_Customer]');
 
 // =========================================================================
 // JSON TREE — bracket matching (json.js renderJsonTree)
@@ -3729,7 +3789,7 @@ ok('xpath highlight: the [ ] constraint brackets are grouped', xpBrackets.length
 console.log('\nJSON tree bracket matching');
 require('../public/js/tools/json.js');
 
-const jtHtml = global.renderJsonTree({ a: [1, 2] }, 0);
+const jtHtml = global.renderJsonTree(global.jsonParseNodes('{"a":[1,2]}').root, 0);
 const jtOpenObj = jtHtml.match(/data-g="([^"]+)">\{<\/span>/);
 ok('json tree: the opening { is a brace tagged with a group id', !!jtOpenObj);
 ok('json tree: the { and } (plus the collapsed-placeholder copy) share the group',
@@ -4056,13 +4116,34 @@ eq('json path: bare identifier key uses dot form', global.jsonPathSegment('$.ord
 eq('json path: non-identifier key falls back to bracket form', global.jsonPathSegment('$', 'first name'), '$["first name"]');
 eq('json path: a quote in the key is escaped', global.jsonPathSegment('$', 'a"b'), '$["a\\"b"]');
 
-const jsonSample = { orders: [ { id: 1, customer: { name: 'Jane Doe', email: 'jane@example.com' } }, { id: 2, customer: { name: 'Bob' } } ], count: 2 };
+const jsonSample = global.jsonParseNodes('{"orders":[{"id":1,"customer":{"name":"Jane Doe","email":"jane@example.com"}},{"id":2,"customer":{"name":"Bob"}}],"count":2}').root;
 ok('json find: matches a nested string value and reports its full path', global.jsonFindMatches(jsonSample, 'jane').includes('$.orders[0].customer.name'));
 ok('json find: matches a key name too, not just values', global.jsonFindMatches(jsonSample, 'email').includes('$.orders[0].customer.email'));
 ok('json find: matches a number leaf by its string form', global.jsonFindMatches(jsonSample, '2').some(function (p) { return p === '$.count' || p === '$.orders[1].id'; }));
 eq('json find: case-insensitive', global.jsonFindMatches(jsonSample, 'JANE').length, global.jsonFindMatches(jsonSample, 'jane').length);
 eq('json find: empty query matches nothing', global.jsonFindMatches(jsonSample, '').length, 0);
 eq('json find: no match returns an empty array, not a thrown error', global.jsonFindMatches(jsonSample, 'zzzznotfound').length, 0);
+
+// The output is built from the input's own tokens: JSON.parse would round the
+// ID, drop the zero of 1.10, keep one of the two "id" keys and sort "10" first.
+const jsonLossy = '{"id":17732923532771331,"price":1.10,"big":1E400,"id":2,"10":[{"a":1,"a":2}],"n":-0}';
+eq('json text: numbers, repeated keys and key order stay as written', global.jsonDocText(jsonLossy, true), jsonLossy);
+eq('json text: ...laid out too', global.jsonDocText('{"id":17732923532771331,"e":[],"o":{},"l":[1.10,null]}'),
+  '{\n  "id": 17732923532771331,\n  "e": [],\n  "o": {},\n  "l": [\n    1.10,\n    null\n  ]\n}');
+{
+  const plain = { s: 'a "b" \\ \n \u0105 {[,:]}', n: [1, -2.5, 1e-7], t: [true, false, null], e: [[], {}, [{}]], 'k "x"': '' };
+  eq('json text: ordinary JSON comes out exactly as from JSON.stringify', global.jsonDocText(JSON.stringify(plain)), JSON.stringify(plain, null, 2));
+  eq('json text: ...minified too', global.jsonDocText(JSON.stringify(plain, null, 3), true), JSON.stringify(plain));
+  let threw = '';
+  try { global.jsonDocText('{"a":1,}'); } catch (e) { threw = e.name; }
+  eq('json text: invalid JSON is refused, never repaired', threw, 'SyntaxError');
+}
+const jsonNodes = global.jsonParseNodes(jsonLossy);
+eq('json tree: every repeated key is reported with its path', jsonNodes.duplicates.join(' '), '$.id $["10"][0].a');
+eq('json tree: a clean document reports none', global.jsonParseNodes('{"a":{"b":1},"c":{"b":1}}').duplicates.length, 0);
+ok('json tree: shows the number as written, and both values of a repeated key',
+  /data-path="\$\.id">17732923532771331</.test(global.renderJsonTree(jsonNodes.root, 0)) && /data-path="\$\.id">2</.test(global.renderJsonTree(jsonNodes.root, 0)));
+eq('json find: a long ID is found by all its digits', global.jsonFindMatches(jsonNodes.root, '17732923532771331').join(), '$.id');
 
 // =========================================================================
 // XML FORMATTER — namespace-prefix display toggle (11.2)
@@ -4486,6 +4567,24 @@ ok('association join: missing target alias falls back to a derived one, not a bl
   const p = global.OQL_PATTERNS[key];
   ok('OQL pattern "' + key + '" is registered with non-empty OQL and a label', !!p && typeof p.oql === 'string' && p.oql.length > 10 && typeof p.label === 'string');
 });
+// Names, literals and comments pass through the translator unchanged.
+const o2s = global.oqlToSql, s2o = global.oqlFromSql;
+eq('oql→sql: C.Name is a column of the alias C, not an entity', o2s('SELECT C.Name FROM Sales.Customer C WHERE C.Age > 1'), 'SELECT C.Name FROM sales$customer C WHERE C.Age > 1');
+eq('oql→sql: ...also with AS and for a subquery', o2s('SELECT T.Nr FROM (SELECT O.Nr FROM Sales.Order AS O) AS T'), 'SELECT T.Nr FROM (SELECT O.Nr FROM sales$order AS O) AS T');
+eq('oql→sql: a table is translated even when an alias has the name of its module', o2s('SELECT Sales.Nr FROM Sales.Order Sales'), 'SELECT Sales.Nr FROM sales$order Sales');
+eq('oql→sql: an entity used without an alias is translated', o2s('SELECT Sales.Customer.Name FROM Sales.Customer'), 'SELECT sales$customer.Name FROM sales$customer');
+eq('oql→sql: a literal and a comment are left alone', o2s("SELECT c.Doc -- Sales.Order\nFROM Sales.Customer c WHERE c.Doc = 'Invoice.Final'"),
+  "SELECT c.Doc -- Sales.Order\nFROM sales$customer c WHERE c.Doc = 'Invoice.Final'");
+const qiAs = o2s('SELECT o.Nr FROM Sales.Customer AS c\nJOIN c/Sales.Order_Customer/Sales.Order AS o');
+ok('oql→sql: AS in an association join is not the alias', /\nJOIN sales\$order o ON c\.id = o\.order_customer \/\*/.test(qiAs) && /\*\/$/.test(qiAs), qiAs);
+ok('oql→sql: ...and the comment names the association as in the model', qiAs.indexOf("association 'Sales.Order_Customer'") !== -1, qiAs);
+const qiOrders = o2s('FROM Sales.Customer c JOIN c/Sales.A/Sales.Order orders LEFT JOIN c/Sales.B/Sales.Line LEFT JOIN c/Sales.C/Sales.Doc d');
+ok('oql→sql: an alias that starts like a keyword is read whole, a keyword is no alias',
+  /c JOIN sales\$order orders ON c\.id = orders\.a /.test(qiOrders) && / LEFT JOIN sales\$line sales_line ON /.test(qiOrders) && / LEFT JOIN sales\$doc d ON /.test(qiOrders), qiOrders);
+eq('sql→oql: a literal is left alone, a quoted table name is translated',
+  s2o("SELECT o.nr FROM \"sales$order\" o WHERE o.doc = 'invoice$final'"), "SELECT o.nr FROM Sales.Order o WHERE o.doc = 'invoice$final'");
+eq("sql→oql: date_trunc('day', …) becomes one token", s2o("d >= date_trunc('day', CURRENT_TIMESTAMP) AND d < CURRENT_TIMESTAMP"), 'd >= [%BeginOfCurrentDay%] AND d < [%CurrentDateTime%]');
+eq("sql→oql: ...and date_trunc('month', …) does not", s2o("date_trunc('month', CURRENT_TIMESTAMP)"), "date_trunc('month', [%CurrentDateTime%])");
 ok('OQL pattern "dateRangeFilter" uses only verified Mendix tokens (no invented EndOf*/BeginOfNext*)', !/EndOf|BeginOfNext/.test(global.OQL_PATTERNS.dateRangeFilter.oql));
 
 // =========================================================================
@@ -4525,6 +4624,16 @@ eq('xpath→oql: empty input produces empty output, not a placeholder query', gl
 const xoSlashInString = global.xpathToOql("//eShop.Customer[WebsiteUrl = 'https://example.com/path']");
 eq('xpath→oql: a slash inside a string literal is never mistaken for an association hop', xoSlashInString.notes.length, 0);
 ok('xpath→oql: the URL value survives untouched', /e\.WebsiteUrl = 'https:\/\/example\.com\/path'/.test(xoSlashInString.oql));
+
+const xoTail = global.xpathToOql("//Sales.Order[Status = 'Open']/Sales.Order_Customer/Sales.Customer[Name = 'X']");
+ok('xpath→oql: a filter on another entity is not put on the root one', /WHERE e\.Status = 'Open' AND \/\* UNTRANSLATED/.test(xoTail.oql) && !/e\.Name/.test(xoTail.oql), xoTail.oql);
+ok('xpath→oql: ...it is named in a note', xoTail.notes.length === 1 && /still selects Sales\.Order: `\/Sales\.Order_Customer\/Sales\.Customer\[Name = 'X'\]`/.test(xoTail.notes[0]), xoTail.notes[0]);
+const xoVar = global.xpathToOql('//Sales.Order[contains(Name, $Search) or starts-with(Name, $Search)]');
+ok('xpath→oql: a variable is not searched for as text', !/LIKE/.test(xoVar.oql) && xoVar.notes.length === 2, xoVar.oql);
+ok('xpath→oql: a condition without brackets is not dropped', /#FIX_ME#/.test(global.xpathToOql("Status = 'Active'").oql));
+ok('xpath→oql: the entity is read without the leading //', /FROM Sales\.Order e\nWHERE e\.Nr = 1$/.test(global.xpathToOql('Sales.Order[Nr = 1]').oql));
+ok('xpath→oql: a note about a condition on several lines stays a comment',
+  global.xpathToOql('//Sales.Order[not(\n  A = 1\n)]').oql.split('\n').every(function (l) { return /^(-- |SELECT |WHERE )/.test(l); }));
 
 // =========================================================================
 // ODATA BUILDER — filter builder, expand paths, URL history (12.5)

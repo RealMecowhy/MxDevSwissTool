@@ -14,7 +14,9 @@
 // at, so nested if-expressions read as nested blocks. Matching `(`/`)` and each
 // `if`/`then`/`else` triple share a hover-highlight group (fvAssignBrackets +
 // mefAssignGroups). String literals are tokenized first, so a keyword hiding
-// inside 'then this' is never mistaken for a break point.
+// inside 'then this' is never mistaken for a break point. Comments (`//` and
+// `/* */`) stay whole, and the line ends after a `//` comment. Characters the
+// tokenizer does not know keep the spacing they came with.
 //
 // Pure: attaches to window/self so scripts/parser-test.js exercises it in
 // plain Node.
@@ -33,15 +35,19 @@ const MEF_CONTROL = ['if', 'then', 'else'];
 // before any word matcher, so their contents never reach keyword scanning.
 const MEF_MATCHERS = [
   fvRe('ws', '[ \\t\\r\\n]+'),
+  fvRe('comment', '\\/\\/[^\\r\\n]*|\\/\\*[\\s\\S]*?\\*\\/'),
   fvRe('str', "'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\""),
   fvRe('sysvar', '\\[%[^\\]]*%\\]'),
   fvRe('num', '\\d+(?:\\.\\d+)?'),
+  // Module.Enumeration.Value and @Module.Constant are one name each. Listed
+  // before the keywords, so a module called `Mod` is not read as `mod`.
+  fvRe('ident', '@?[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)+'),
   fvWords('kw', MEF_KEYWORDS),
   fvWords('ctrl', MEF_CONTROL),
   fvFnCall('fn'),
-  fvRe('var', '\\$[A-Za-z_]\\w*(?:\\/[A-Za-z_]\\w*)*'),
+  fvRe('var', '\\$[A-Za-z_]\\w*(?:\\/[A-Za-z_][\\w.]*)*'),
   fvRe('ident', '[A-Za-z_]\\w*'),
-  fvRe('op', '!=|<=|>=|=|<|>|\\+|\\-|\\*'),
+  fvRe('op', '!=|<=|>=|=|<|>|\\+|\\-|\\*|:'),
   fvRe('paren', '[()]')
 ];
 
@@ -59,14 +65,25 @@ function mefNeedSpace(prev, cur) {
   if (cur.v === '(') {
     if (prev.t === 'fn') return false;
     if (prev.t === 'kw' && /^(true|false)$/i.test(prev.v)) return false;
-    return true;
+    return !prev.unary;
   }
+  if (prev.unary) return false;
+  if ((prev.t === 'punct' && prev.v !== ',') || cur.t === 'punct') return cur.sp;
   return true;
+}
+
+// A minus with nothing to subtract from: `-1`, `$x * -1`, `then -$Total`.
+function mefIsUnaryMinus(prev, cur) {
+  if (cur.v !== '-') return false;
+  return !prev || prev.v === '(' || prev.v === ',' || prev.t === 'op' || prev.t === 'ctrl' ||
+    (prev.t === 'kw' && /^(and|or|not|div|mod)$/i.test(prev.v));
 }
 
 // Lays out core tokens (whitespace stripped) into the final stream: a newline +
 // depth indent before each control keyword, canonical single spaces elsewhere.
 // `else if` is kept on one line — the `if` right after an `else` does not break.
+// A line also ends after a `//` comment, and a comment that stood on its own line
+// stays on its own line.
 function mefLayout(core) {
   const out = [];
   let depth = 0, prev = null;
@@ -75,7 +92,10 @@ function mefLayout(core) {
     const w = tk.v.toLowerCase();
     const isCtrl = tk.t === 'ctrl';
     const afterElse = prev && prev.t === 'ctrl' && prev.v.toLowerCase() === 'else';
-    const breakHere = isCtrl && !(w === 'if' && afterElse);
+    const afterComment = prev && prev.t === 'comment';
+    const breakHere = (isCtrl && !(w === 'if' && afterElse)) ||
+      (afterComment && (tk.nl || prev.v.indexOf('//') === 0)) || (tk.t === 'comment' && tk.nl);
+    tk.unary = mefIsUnaryMinus(prev, tk);
     if (breakHere) {
       if (out.length) out.push({ t: 'ws', v: '\n' + '  '.repeat(depth) });
     } else if (out.length && mefNeedSpace(prev, tk)) {
@@ -105,11 +125,17 @@ function mefAssignGroups(tokens) {
 }
 
 // Pretty-prints to plain text (Copy / tests): tokenize → strip ws → lay out →
-// join. Trailing spaces per line are trimmed; already-clean input round-trips.
+// join. Each token remembers the whitespace that stood before it: `sp` (any) and
+// `nl` (with a line end). Already-clean input round-trips.
 function mefFormat(expr) {
-  const core = mefRawTokens(expr).filter(function (t) { return t.t !== 'ws'; });
-  const laid = mefLayout(core);
-  return laid.map(function (t) { return t.v; }).join('').replace(/[ \t]+$/gm, '').trim();
+  const core = [];
+  let ws = '';
+  mefRawTokens(expr).forEach(function (t) {
+    if (t.t === 'ws') { ws = t.v; return; }
+    core.push({ t: t.t, v: t.t === 'comment' ? t.v.trim() : t.v, sp: ws !== '', nl: ws.indexOf('\n') !== -1 });
+    ws = '';
+  });
+  return mefLayout(core).map(function (t) { return t.v; }).join('');
 }
 
 // Highlights already-laid-out text → HTML (also the Edit⇄View re-highlighter):

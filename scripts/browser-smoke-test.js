@@ -1683,6 +1683,76 @@ async function run() {
     eq('Log Viewer: ...dropped over an open log it says why nothing changed', shown.errorOverLog, 'log, 1 toast');
     eq('Log Viewer: ...and is not passed over when it comes first', shown.errorThenLog, 'log, 1 toast');
 
+    // XML needs the browser's DOMParser, so its output is checked here, together
+    // with what the Copy buttons put on the clipboard.
+    console.log('\nFormatters keep the content');
+    const fmt = await page.evaluate(async text => {
+      const until = async f => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 25)); };
+      let clip = null;
+      const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async t => { clip = t; } } });
+      const copied = async fn => { clip = null; fn(); await until(() => clip !== null); return clip; };
+      const out = {};
+      const xml = async src => {
+        document.getElementById('xml-input').value = src;
+        window.xmlFormat();
+        const pretty = await copied(window.xmlCopyOutput);
+        window.xmlMinify();
+        return { pretty, min: document.getElementById('xml-tree-output').textContent, minCopied: await copied(window.xmlCopyOutput) };
+      };
+      window.navigate('xml-formatter', null);
+      out.escaped = await xml('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE a [<!ENTITY co "x">]>\n<!-- c -->\n<a n="5 &lt; 6 &amp; &quot;x&quot;&#10;y">\n<b>Smith &amp; Sons</b><e/></a>');
+      out.mixed = await xml('<r><p>Hello <b>big</b> <i>world</i>!</p><c><![CDATA[x < y]]></c><s> </s><k xml:space="preserve"> <z/> </k></r>');
+      const again = new DOMParser().parseFromString(out.escaped.pretty, 'application/xml');
+      out.sameValues = again.documentElement.getAttribute('n') + '|' + again.querySelector('b').textContent;
+      document.getElementById('xml-input').value = '<r a="&lt;"><b>Smith &amp; Sons</b><p>x <i>y</i></p></r>';
+      window.xmlFormat();
+      out.tree = document.getElementById('xml-tree-output').textContent;
+      document.getElementById('xml-xpath-input').value = '//i';
+      window.xmlXPathEval();
+      out.found = document.getElementById('xml-xpath-count').textContent;
+      document.getElementById('xml-xpath-input').value = '';
+
+      window.navigate('json-formatter', null);
+      document.getElementById('json-input').value = '{"id":17732923532771331,"id":1.10}';
+      window.jsonFormat();
+      out.badge = document.getElementById('json-status').textContent.replace(/\s+/g, ' ').trim();
+      out.badgeTitle = document.querySelector('#json-status .badge-warning').title;
+      out.json = await copied(window.jsonCopyOutput);
+      window.jsonMinify();
+      out.jsonMin = await copied(window.jsonCopyOutput);
+
+      window.navigate('ws-rest-extractor', null);
+      window.wsreClear();
+      window.wsreLoadText(text);
+      await until(() => document.querySelector('#wsre-call-list .wsre-list-item'));
+      document.querySelector('#wsre-call-list .wsre-list-item').click();
+      await until(() => window._wsreSelectedCall);
+      const button = document.createElement('button');
+      window._wsreSelectedCall.responseBody = '{"id":17732923532771331}';
+      out.restJson = await copied(() => window.wsreCopyContent('wsre-response-content', button));
+      window._wsreSelectedCall.responseBody = '<?xml version="1.0"?><e><b><c>1 &lt; 2</c></b></e>';
+      out.soap = await copied(() => window.wsreCopyContent('wsre-response-content', button));
+      window.wsreClear();
+      if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard); else delete navigator.clipboard;
+      return out;
+    }, LOG);
+    const decl = '<?xml version="1.0" encoding="UTF-8"?>', attr = 'n="5 &lt; 6 &amp; &quot;x&quot;&#10;y"';
+    eq('XML: Copy keeps the declaration, the DOCTYPE and every escape', fmt.escaped.pretty,
+      decl + '\n<!DOCTYPE a [<!ENTITY co "x">]>\n<!-- c -->\n<a ' + attr + '>\n  <b>Smith &amp; Sons</b>\n  <e />\n</a>');
+    eq('XML: ...so it reads back with the same values', fmt.sameValues, '5 < 6 & "x"\ny|Smith & Sons');
+    eq('XML: Minify keeps them too', fmt.escaped.min, decl + '<!DOCTYPE a [<!ENTITY co "x">]><!-- c --><a ' + attr + '><b>Smith &amp; Sons</b><e /></a>');
+    eq('XML: Copy after Minify hands over the minified text', fmt.escaped.minCopied, fmt.escaped.min);
+    eq('XML: text with tags in it, CDATA and spaces stay as written', fmt.mixed.pretty,
+      '<r>\n  <p>Hello <b>big</b> <i>world</i>!</p>\n  <c><![CDATA[x < y]]></c>\n  <s> </s>\n  <k xml:space="preserve"> <z /> </k>\n</r>');
+    ok('XML: the tree shows the source, not the decoded value', /<r a="&lt;">/.test(fmt.tree) && /<b>Smith &amp; Sons<\/b>/.test(fmt.tree) && /<p>x <i>y<\/i><\/p>/.test(fmt.tree), fmt.tree);
+    eq('XML: the query box still finds a tag inside a text', fmt.found, '1/1');
+    eq('JSON: a repeated key is pointed out', fmt.badge + ' | ' + fmt.badgeTitle, '✓ Valid JSON Duplicate key | Repeated: $.id. Most parsers keep only the last value.');
+    eq('JSON: Copy keeps the ID, the zero and both keys', fmt.json, '{\n  "id": 17732923532771331,\n  "id": 1.10\n}');
+    eq('JSON: Copy after Minify hands over the minified text', fmt.jsonMin, '{"id":17732923532771331,"id":1.10}');
+    eq('REST & WS Extractor: a long ID in a JSON body is copied as sent', fmt.restJson, '{\n  "id": 17732923532771331\n}');
+    eq('REST & WS Extractor: a SOAP body is copied as valid XML', fmt.soap, '<?xml version="1.0"?>\n<e>\n  <b>\n    <c>1 &lt; 2</c>\n  </b>\n</e>');
+
     // Service worker (audit A01): Cache Storage may hold the app's own static
     // files and nothing else, and the app must still open with the network gone.
     // The probe is a same-origin GET answered 200 that is not a static file of

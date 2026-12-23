@@ -6,6 +6,85 @@ let xmlIdCounter = 0;
 let xmlHideNamespaces = false;
 let xmlXPathResults = [];
 let xmlXPathIndex = -1;
+// Copy hands over what the output pane shows: the minified text after Minify.
+let xmlShowsMinified = false;
+
+// ── parsing and serializing ─────────────────────────────────────────────────
+// The DOM holds decoded values and forgets the XML declaration and the DOCTYPE,
+// so writing it back means escaping again and taking those two from the source.
+function xmlParse(raw) {
+  const doc = new DOMParser().parseFromString(raw, 'application/xml');
+  const parserError = doc.getElementsByTagName('parsererror');
+  if (parserError.length > 0) throw new Error(parserError[0].textContent);
+  return doc;
+}
+function xmlDeclaration(raw) {
+  const m = /^\s*(<\?xml\s[^>]*\?>)/.exec(raw);
+  return m ? m[1] : '';
+}
+function xmlDoctype(raw) {
+  const m = /<!DOCTYPE[^>[]*(?:\[[\s\S]*?\]\s*)?>/.exec(raw);
+  return m ? m[0] : '';
+}
+function xmlEscText(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r/g, '&#13;');
+}
+function xmlEscAttr(s) {
+  return xmlEscText(s).replace(/"/g, '&quot;').replace(/\t/g, '&#9;').replace(/\n/g, '&#10;');
+}
+
+// The children to lay out on their own lines, or null when the whitespace in
+// this element belongs to its content and the element has to stay as written:
+// it holds text or CDATA, only spaces (`<sep> </sep>`), or xml:space="preserve".
+function xmlLayoutChildren(node) {
+  const kids = Array.from(node.childNodes);
+  if (node.getAttribute('xml:space') === 'preserve') return null;
+  if (kids.some(c => c.nodeType === 4 || (c.nodeType === 3 && c.nodeValue.trim()))) return null;
+  if (kids.length === 1 && kids[0].nodeType === 3 && kids[0].nodeValue.indexOf('\n') === -1) return null;
+  return kids.filter(c => c.nodeType !== 3);
+}
+function xmlOpenTag(node) {
+  return '<' + node.nodeName + Array.from(node.attributes).map(a => ' ' + a.name + '="' + xmlEscAttr(a.value) + '"').join('');
+}
+// The node as written: no whitespace added or removed.
+function xmlVerbatim(node) {
+  if (node.nodeType === 3) return xmlEscText(node.nodeValue);
+  if (node.nodeType === 4) return '<![CDATA[' + node.nodeValue + ']]>';
+  if (node.nodeType === 8) return '<!--' + node.nodeValue + '-->';
+  if (node.nodeType === 7) return '<?' + node.nodeName + ' ' + node.nodeValue + '?>';
+  if (node.nodeType !== 1) return '';
+  if (!node.childNodes.length) return xmlOpenTag(node) + ' />';
+  return xmlOpenTag(node) + '>' + Array.from(node.childNodes).map(xmlVerbatim).join('') + '</' + node.nodeName + '>';
+}
+function serializeXmlPretty(node, depth) {
+  const kids = node.nodeType === 1 ? xmlLayoutChildren(node) : null;
+  if (!kids) return xmlVerbatim(node);
+  if (!kids.length) return xmlOpenTag(node) + ' />';
+  const i = '  '.repeat(depth), ni = '  '.repeat(depth + 1);
+  return xmlOpenTag(node) + '>\n' +
+    kids.map(c => ni + serializeXmlPretty(c, depth + 1)).join('\n') +
+    '\n' + i + '</' + node.nodeName + '>';
+}
+function serializeXmlMin(node) {
+  const kids = node.nodeType === 1 ? xmlLayoutChildren(node) : null;
+  if (!kids) return xmlVerbatim(node);
+  if (!kids.length) return xmlOpenTag(node) + ' />';
+  return xmlOpenTag(node) + '>' + kids.map(serializeXmlMin).join('') + '</' + node.nodeName + '>';
+}
+// A whole document as text. Throws on XML that does not parse. Shared with the
+// HAR Analyzer and the REST & WS Extractor.
+function xmlDocText(raw, minify) {
+  const parts = Array.from(xmlParse(raw).childNodes).map(n =>
+    n.nodeType === 10 ? xmlDoctype(raw) : (minify ? serializeXmlMin(n) : serializeXmlPretty(n, 0)));
+  return [xmlDeclaration(raw)].concat(parts).filter(Boolean).join(minify ? '' : '\n');
+}
+// The same document as the highlighted, collapsible tree.
+function xmlDocHtml(raw, doc) {
+  const line = s => s ? '<span class="xml-cdata">' + escHtml(s) + '</span>' : '';
+  const parts = Array.from((doc || xmlParse(raw)).childNodes).map(n =>
+    n.nodeType === 10 ? line(xmlDoctype(raw)) : renderXmlTree(n, 0));
+  return [line(xmlDeclaration(raw))].concat(parts).filter(Boolean).join('\n');
+}
 
 function xmlResetInteractiveState() {
   xmlLastDoc = null;
@@ -22,6 +101,7 @@ function xmlResetInteractiveState() {
 }
 
 function xmlFormat() {
+  xmlShowsMinified = false;
   const raw = document.getElementById('xml-input').value.trim();
   if (!raw) {
     document.getElementById('xml-tree-output').innerHTML = '<div class="empty-output">Output will appear here…</div>';
@@ -30,21 +110,12 @@ function xmlFormat() {
     return;
   }
   try {
-    const parser = new DOMParser();
-    const xmlDoc = parser.parseFromString(raw, "application/xml");
-    const parserError = xmlDoc.getElementsByTagName("parsererror");
-    if (parserError.length > 0) {
-      throw new Error(parserError[0].textContent);
-    }
+    const xmlDoc = xmlParse(raw);
     document.getElementById('xml-status').innerHTML = '<span class="badge badge-success">&#10003; Valid XML</span>';
-    const roots = Array.from(xmlDoc.childNodes).filter(c => {
-      if (c.nodeType === 3 && !c.nodeValue.trim()) return false;
-      return true;
-    });
     xmlLastDoc = xmlDoc;
     xmlNodeIdMap = new WeakMap();
     xmlIdCounter = 0;
-    document.getElementById('xml-tree-output').innerHTML = roots.map(r => renderXmlTree(r, 0)).join('\n');
+    document.getElementById('xml-tree-output').innerHTML = xmlDocHtml(raw, xmlDoc);
     addXmlToggleListeners();
     const xfBar = document.getElementById('xml-find-bar');
     if (xfBar) xfBar.style.display = '';
@@ -61,38 +132,15 @@ function xmlMinify() {
   try {
     const raw = document.getElementById('xml-input').value.trim();
     if (!raw) return;
-    const parser = new DOMParser();
-    const xmlDoc = parser.parseFromString(raw, "application/xml");
-    const parserError = xmlDoc.getElementsByTagName("parsererror");
-    if (parserError.length > 0) {
-      throw new Error(parserError[0].textContent);
-    }
-    const minifyNode = (node) => {
-      if (node.nodeType === 3) return node.nodeValue.trim();
-      if (node.nodeType === 4) return '<![CDATA[' + node.nodeValue + ']]>';
-      if (node.nodeType === 8) return '<!--' + node.nodeValue + '-->';
-      if (node.nodeType === 7) return '<?' + node.nodeName + ' ' + node.nodeValue + '?>';
-      if (node.nodeType === 1) {
-        const name = node.nodeName;
-        let attrs = '';
-        for (let j = 0; j < node.attributes.length; j++) {
-          const attr = node.attributes[j];
-          attrs += ' ' + attr.name + '="' + attr.value + '"';
-        }
-        const childrenStr = Array.from(node.childNodes).map(minifyNode).join('');
-        if (!childrenStr) return '<' + name + attrs + ' />';
-        return '<' + name + attrs + '>' + childrenStr + '</' + name + '>';
-      }
-      if (node.nodeType === 9) return Array.from(node.childNodes).map(minifyNode).join('');
-      return '';
-    };
-    document.getElementById('xml-tree-output').innerHTML = '<span class="jt-str">' + escHtml(minifyNode(xmlDoc)) + '</span>';
+    document.getElementById('xml-tree-output').innerHTML = '<span class="jt-str">' + escHtml(xmlDocText(raw, true)) + '</span>';
+    xmlShowsMinified = true;
   } catch(e) {
     document.getElementById('xml-tree-output').innerHTML = '<div class="jt-error">Parse error: ' + escHtml(e.message) + '</div>';
   }
 }
 
-function renderXmlTree(node, depth) {
+// `verbatim`: an ancestor holds text, so nothing may move onto its own line.
+function renderXmlTree(node, depth, verbatim) {
   const i = '  '.repeat(depth), ni = '  '.repeat(depth+1);
   const brO = '<span class="xml-bracket">&lt;</span>';
   const brC = '<span class="xml-bracket">&gt;</span>';
@@ -100,12 +148,9 @@ function renderXmlTree(node, depth) {
   const brE = '<span class="xml-bracket">&lt;/</span>';
   
   if (node.nodeType === 3) {
-    const text = node.nodeValue.trim();
-    if (!text) return '';
-    const l = text.toLowerCase();
-    if (!isNaN(Number(text))) return '<span class="jt-num">' + escHtml(text) + '</span>';
-    if (l === 'true' || l === 'false') return '<span class="jt-bool">' + escHtml(text) + '</span>';
-    return '<span class="jt-str">' + escHtml(text) + '</span>';
+    const l = node.nodeValue.trim().toLowerCase();
+    const cls = l && !isNaN(Number(l)) ? 'jt-num' : (l === 'true' || l === 'false' ? 'jt-bool' : 'jt-str');
+    return '<span class="' + cls + '">' + escHtml(xmlEscText(node.nodeValue)) + '</span>';
   }
   if (node.nodeType === 4) {
     return '<span class="xml-cdata">' + brO + '![CDATA[' + escHtml(node.nodeValue) + ']]' + brC + '</span>';
@@ -124,25 +169,17 @@ function renderXmlTree(node, depth) {
     for (let j = 0; j < node.attributes.length; j++) {
       const attr = node.attributes[j];
       if (xmlHideNamespaces && (attr.name === 'xmlns' || attr.name.indexOf('xmlns:') === 0)) continue;
-      attrs += ' <span class="xml-attr-name">' + escHtml(xmlDisplayName(attr.name)) + '</span>=<span class="xml-attr-val">"' + escHtml(attr.value) + '"</span>';
+      attrs += ' <span class="xml-attr-name">' + escHtml(xmlDisplayName(attr.name)) + '</span>=<span class="xml-attr-val">"' + escHtml(xmlEscAttr(attr.value)) + '"</span>';
     }
-    const children = Array.from(node.childNodes).filter(c => {
-      if (c.nodeType === 3 && !c.nodeValue.trim()) return false;
-      return true;
-    });
+    const layout = verbatim ? null : xmlLayoutChildren(node);
+    const children = layout || Array.from(node.childNodes);
     let inner;
     if (children.length === 0) {
       inner = brO + '<span class="xml-tag">' + name + '</span>' + attrs + ' ' + brS;
-    } else if (children.length === 1 && children[0].nodeType === 3) {
-      const text = children[0].nodeValue.trim();
-      let textHtml = '';
-      if (text) {
-        const l = text.toLowerCase();
-        if (!isNaN(Number(text))) textHtml = '<span class="jt-num">' + escHtml(text) + '</span>';
-        else if (l === 'true' || l === 'false') textHtml = '<span class="jt-bool">' + escHtml(text) + '</span>';
-        else textHtml = '<span class="jt-str">' + escHtml(text) + '</span>';
-      }
-      inner = brO + '<span class="xml-tag">' + name + '</span>' + attrs + brC + textHtml + brE + '<span class="xml-tag">' + name + '</span>' + brC;
+    } else if (!layout) {
+      inner = brO + '<span class="xml-tag">' + name + '</span>' + attrs + brC +
+        children.map(c => renderXmlTree(c, depth, true)).join('') +
+        brE + '<span class="xml-tag">' + name + '</span>' + brC;
     } else {
       const id = 'xmln' + Math.random().toString(36).slice(2);
       // `data-g` links the opening tag name to its matching closing tag name
@@ -166,40 +203,6 @@ function xmlDisplayName(name, hide) {
   if (!h) return name;
   const idx = name.indexOf(':');
   return idx === -1 ? name : name.slice(idx + 1);
-}
-
-function serializeXmlPretty(node, depth) {
-  const i = '  '.repeat(depth), ni = '  '.repeat(depth+1);
-  if (node.nodeType === 3) {
-    const text = node.nodeValue.trim();
-    return text ? text : '';
-  }
-  if (node.nodeType === 4) return '<![CDATA[' + node.nodeValue + ']]>';
-  if (node.nodeType === 8) return '<!--' + node.nodeValue + '-->';
-  if (node.nodeType === 7) return '<?' + node.nodeName + ' ' + node.nodeValue + '?>';
-  if (node.nodeType === 1) {
-    const name = node.nodeName;
-    let attrs = '';
-    for (let j = 0; j < node.attributes.length; j++) {
-      const attr = node.attributes[j];
-      attrs += ' ' + attr.name + '="' + attr.value + '"';
-    }
-    const children = Array.from(node.childNodes).filter(c => {
-      if (c.nodeType === 3 && !c.nodeValue.trim()) return false;
-      return true;
-    });
-    if (children.length === 0) return '<' + name + attrs + ' />';
-    if (children.length === 1 && children[0].nodeType === 3) {
-      return '<' + name + attrs + '>' + children[0].nodeValue.trim() + '</' + name + '>';
-    }
-    return '<' + name + attrs + '>\n' +
-      children.map(c => ni + serializeXmlPretty(c, depth + 1)).filter(s => s.trim() !== '').join('\n') +
-      '\n' + i + '</' + name + '>';
-  }
-  if (node.nodeType === 9) {
-    return Array.from(node.childNodes).map(c => serializeXmlPretty(c, 0)).filter(s => s.trim() !== '').join('\n');
-  }
-  return '';
 }
 
 function addXmlToggleListeners() {
@@ -285,13 +288,8 @@ function xmlCopyOutput() {
   try {
     const raw = document.getElementById('xml-input').value.trim();
     if (raw) {
-      const parser = new DOMParser();
-      const xmlDoc = parser.parseFromString(raw, "application/xml");
-      const parserError = xmlDoc.getElementsByTagName("parsererror");
-      if (parserError.length === 0) {
-        copyToClipboard(serializeXmlPretty(xmlDoc, 0));
-        return;
-      }
+      copyToClipboard(xmlDocText(raw, xmlShowsMinified));
+      return;
     }
   } catch(e) {}
   copyToClipboard(document.getElementById('xml-tree-output').innerText);
@@ -330,7 +328,8 @@ function xmlCollapseAll() {
 window.xmlFormat = xmlFormat;
 window.xmlMinify = xmlMinify;
 window.renderXmlTree = renderXmlTree;
-window.serializeXmlPretty = serializeXmlPretty;
+window.xmlDocText = xmlDocText;
+window.xmlDocHtml = xmlDocHtml;
 window.addXmlToggleListeners = addXmlToggleListeners;
 window.xmlCopyOutput = xmlCopyOutput;
 window.xmlExpandAll = xmlExpandAll;

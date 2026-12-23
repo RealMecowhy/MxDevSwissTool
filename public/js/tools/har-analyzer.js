@@ -364,13 +364,10 @@ function harPretty(text) {
   if (!text) return '';
   const t = text.trim();
   if (t[0] === '{' || t[0] === '[') {
-    try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { return text; }
+    try { return window.jsonDocText(t); } catch (e) { return text; }
   }
-  if (t[0] === '<' && typeof DOMParser !== 'undefined' && window.serializeXmlPretty) {
-    try {
-      const doc = new DOMParser().parseFromString(t, 'application/xml');
-      if (!doc.querySelector('parsererror')) return window.serializeXmlPretty(doc.documentElement, 0);
-    } catch (e) { /* keep raw */ }
+  if (t[0] === '<' && typeof DOMParser !== 'undefined') {
+    try { return window.xmlDocText(t); } catch (e) { /* keep raw */ }
   }
   return text;
 }
@@ -385,11 +382,8 @@ function harHighlightBody(text) {
   if ((t[0] === '{' || t[0] === '[') && window.highlightJsonSimple) {
     try { JSON.parse(t); return { html: window.highlightJsonSimple(pretty), isXml: false }; } catch (e) { /* fall through */ }
   }
-  if (t[0] === '<' && typeof DOMParser !== 'undefined' && window.renderXmlTree) {
-    try {
-      const doc = new DOMParser().parseFromString(t, 'application/xml');
-      if (!doc.querySelector('parsererror')) return { html: window.renderXmlTree(doc.documentElement, 0), isXml: true };
-    } catch (e) { /* fall through */ }
+  if (t[0] === '<' && typeof DOMParser !== 'undefined') {
+    try { return { html: window.xmlDocHtml(t), isXml: true }; } catch (e) { /* fall through */ }
   }
   return { html: window.escHtml ? window.escHtml(pretty) : pretty, isXml: false };
 }

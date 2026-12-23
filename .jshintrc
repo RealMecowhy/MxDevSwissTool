@@ -35,6 +35,8 @@
     "sqeUnmask": false,
     "sqeSplitTopLevel": false,
     "sqePrettify": false,
+    "sqeMinify": false,
+    "sqeTerminate": false,
     "sqeMark": false,
     "mefFormatClick": false,
     "fvTokenize": false,

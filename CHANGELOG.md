@@ -14,6 +14,50 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## v1.78.0 — 2026-12-23
+
+**The formatters change the layout and nothing else.** Fixes only. Formatted
+text used to look right and could still differ from what you pasted.
+
+### Fixed
+
+- **SQL Formatter: the second subquery on a line is no longer lost.** With two
+  CTEs, two control characters stood in its place. "Copy for EXPLAIN" in the Log
+  Query Extractor uses the same formatter.
+- **SQL Formatter: a `--` comment no longer swallows the next column.** It stays
+  at the end of its line. Minify writes it as `/* */`, because on one line it
+  commented out the rest of the query. The `;` that "Analyze in Query
+  Intelligence" adds goes behind such a comment.
+- **SQL and OQL Formatter: a name is not a keyword.** `o.offset` and
+  `sales$set` were broken over two lines, and `o.End` became `o.END`.
+- **JSON Formatter: numbers stay as written.** `17732923532771331` was shown
+  and copied as `…332`, under a "Valid JSON" badge, and `1.10` as `1.1`. Keys
+  that look like numbers no longer move to the front.
+- **JSON Formatter: a key that appears twice is shown twice** and marked with a
+  "Duplicate key" badge. The first value used to disappear.
+- **XML Formatter: Copy and Minify give valid XML.** `&amp;` and `&lt;` came out
+  as `&` and `<`, and the declaration and the DOCTYPE were dropped. Text with
+  tags in it, CDATA and spaces inside a value stay as they are.
+- **JSON and XML Formatter: Copy after Minify copies the minified text.** It
+  copied the indented one.
+- **REST & WS Extractor: a copied body is the body that was sent.** An XML body
+  was copied with the folding arrows in it, and a JSON body with rounded
+  numbers. The Client Traffic Analyzer shows the numbers as sent, too.
+- **Microflow Expression Formatter: no spaces inside names.**
+  `Sales.OrderStatus.Open` became `Sales . OrderStatus . Open`, and comments
+  were taken apart.
+- **XPath Formatter: `$currentUser`** no longer becomes `$ currentUser`.
+- **OQL ↔ SQL Translator: aliases, text values and comments are left alone.**
+  `C.Name` became `c$name` and `'Invoice.Final'` became `'invoice$final'`. In an
+  association join, `AS o` gave a table named `AS`, and a join on the same line
+  was glued to the word before it.
+- **XPath → OQL: a filter on another entity is not put on the first one.** The
+  part that cannot be translated is named in a comment and stops the query from
+  running. The same goes for `contains(Name, $Search)`, which searched for the
+  text "$Search".
+
+---
+
 ## v1.77.1 — 2026-12-22
 
 **The parsers no longer show what the input does not say.** Fixes only, from a

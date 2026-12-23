@@ -54,7 +54,7 @@ The toolkit is divided into logical categories to assist you across the entire d
   ![Data Factory](assets/screenshot-data-factory.png)
 
 ### 3. Data & Formatting
-* **JSON / XML Formatters**: Format, validate, and explore payloads with interactive tree views.
+* **JSON / XML Formatters**: Format, validate, and explore payloads with interactive tree views. Only the layout changes: a 17-digit Mendix ID keeps every digit, escaped characters stay escaped, and a key that appears twice in one object is pointed out.
   ![JSON Formatter](assets/screenshot-json-formatter.png)
 * **SQL Formatter**: Format and highlight complex ORM-generated database queries — keywords, functions, operators and column paths each coloured, with hover bracket-matching and an editable output view — plus configurable indent (2/4) and keyword casing. **Analyze in Query Intelligence** copies a ready-to-run `EXPLAIN ANALYZE` for the query and jumps straight to the Explain tab.
 * **Microflow Expression Formatter**: Pretty-print a one-line Mendix Expression editor value into indented, syntax-highlighted `if/then/else` and arithmetic — nested `if`s read as nested blocks instead of a run-on line. Space-stripped paste is re-spaced automatically; hover an `if` to highlight its matching `else`, or a bracket to highlight its partner; edit the result before copying.

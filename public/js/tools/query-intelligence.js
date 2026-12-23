@@ -302,8 +302,14 @@ function oqlHighlight(oql) {
 // the ON clause names the association explicitly and flags it for the one
 // manual check that's actually required — the JOIN shape and target table are
 // still 100% derived, not guessed.
+
+// `o` or `AS o` behind a table; the lookahead keeps the next clause from being
+// read as a name.
+const OQL_ALIAS = '(?:AS\\s+)?(?!(?:AS|WHERE|GROUP|ORDER|HAVING|LIMIT|OFFSET|UNION|ON|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|JOIN|AND|OR|SELECT|FROM)\\b)([a-zA-Z_][a-zA-Z0-9_]*)';
+
 function oqlTranslateAssociationJoins(text) {
-  const joinRegex = /((?:INNER|LEFT(?: OUTER)?|RIGHT(?: OUTER)?|FULL(?: OUTER)?|CROSS)?\s*JOIN)\s+([a-zA-Z0-9_]+)\/([a-zA-Z0-9_.\/]+)\/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)(?:\s+(?!WHERE|GROUP|ORDER|HAVING|LIMIT|ON)([a-zA-Z0-9_]+))?/gi;
+  const joinRegex = new RegExp('\\b((?:(?:INNER|(?:LEFT|RIGHT|FULL)(?:\\s+OUTER)?|CROSS)\\s+)?JOIN)\\s+' +
+    '([a-zA-Z0-9_]+)\\/([a-zA-Z0-9_.\\/]+)\\/([a-zA-Z0-9_]+)\\.([a-zA-Z0-9_]+)\\b(?:\\s+' + OQL_ALIAS + ')?', 'gi');
   return text.replace(joinRegex, function (m, joinKw, parentAlias, assocPath, targetModule, targetEntity, targetAliasRaw) {
     const targetTable = (targetModule + '$' + targetEntity).toLowerCase();
     const targetAlias = targetAliasRaw || (targetModule + '_' + targetEntity).toLowerCase();
@@ -316,39 +322,64 @@ function oqlTranslateAssociationJoins(text) {
   });
 }
 
+// The names a query gives its tables, lower-cased: `FROM Sales.Customer C`,
+// `JOIN … AS C`, `(SELECT …) C`. `C.Name` is then a column, not Module.Entity.
+function oqlAliases(code) {
+  const names = new Set();
+  const re = new RegExp('(?:\\b(?:FROM|JOIN)\\s+[\\w.\\/]+\\s+|\\)\\s*)' + OQL_ALIAS, 'gi');
+  for (const m of code.matchAll(re)) names.add(m[1].toLowerCase());
+  return names;
+}
+
+// Both directions work on masked text, so a literal ('Invoice.Final') or a
+// comment is never translated.
+
+// OQL -> SQL (PostgreSQL)
+function oqlToSql(oql) {
+  // Association joins first — this consumes the `alias/Module.Assoc/Module.
+  // Entity` path into real SQL syntax before the generic entity-path regex
+  // below would otherwise corrupt it. They add a comment of their own, so the
+  // text is masked again behind them.
+  const source = sqeMask(oql);
+  const aliases = oqlAliases(source.masked);
+  const { masked, tokens } = sqeMask(sqeUnmask(oqlTranslateAssociationJoins(source.masked), source.tokens));
+  let val = masked.replace(/(\b(?:[Ff][Rr][Oo][Mm]|[Jj][Oo][Ii][Nn])\s+)?\b([A-Z][a-zA-Z0-9_]*)\.([A-Z][a-zA-Z0-9_]*)\b/g, (m, table, p1, p2) => {
+    if (!table && aliases.has(p1.toLowerCase())) return m;
+    return (table || '') + (p1 + '$' + p2).toLowerCase();
+  });
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+String\s*\)/gi, 'CAST($1 AS VARCHAR)');
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+DateTime\s*\)/gi, 'CAST($1 AS TIMESTAMP)');
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+Integer\s*\)/gi, 'CAST($1 AS INT)');
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+Float\s*\)/gi, 'CAST($1 AS DOUBLE PRECISION)');
+  val = val.replace(/\[%CurrentDateTime%\]/gi, 'CURRENT_TIMESTAMP');
+  val = val.replace(/\[%BeginOfCurrentDay%\]/gi, "date_trunc('day', CURRENT_TIMESTAMP)");
+  return sqeUnmask(val, tokens);
+}
+
+// SQL -> OQL
+function oqlFromSql(sql) {
+  const { masked, tokens } = sqeMask(sql);
+  const entity = name => name.replace(/\b([a-z0-9_]+)\$([a-z0-9_]+)\b/g, (m, p1, p2) => {
+    const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+    return cap(p1) + '.' + cap(p2);
+  });
+  // The runtime logs table names in double quotes: "sales$order".
+  tokens.forEach(t => { if (/^"[a-z0-9_]+\$[a-z0-9_]+"$/.test(t.raw)) t.raw = entity(t.raw.slice(1, -1)); });
+  let val = entity(masked);
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+VARCHAR\s*\)/gi, 'CAST($1 AS String)');
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+TIMESTAMP\s*\)/gi, 'CAST($1 AS DateTime)');
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+INT\s*\)/gi, 'CAST($1 AS Integer)');
+  val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+DOUBLE PRECISION\s*\)/gi, 'CAST($1 AS Float)');
+  const today = new RegExp('\\bdate_trunc\\(\\s*' + sqeMark + '(\\d+)' + sqeMark + '\\s*,\\s*CURRENT_TIMESTAMP\\s*\\)', 'gi');
+  val = val.replace(today, (m, unit) => /^'day'$/i.test(tokens[Number(unit)].raw) ? '[%BeginOfCurrentDay%]' : m);
+  val = val.replace(/\bCURRENT_TIMESTAMP\b/gi, '[%CurrentDateTime%]');
+  return sqeUnmask(val, tokens);
+}
+
 function translateOqlSql() {
   const dir = document.getElementById('oql-sql-dir').value;
-  let val = document.getElementById('oql-sql-input').value;
-  const out = document.getElementById('oql-sql-output');
-  if (!val.trim()) { out.value = ''; return; }
-
-  if (dir === 'o2s') {
-    // OQL -> SQL (PostgreSQL). Association joins first — this consumes the
-    // `alias/Module.Assoc/Module.Entity` path into real SQL syntax before the
-    // generic entity-path regex below would otherwise corrupt it.
-    val = oqlTranslateAssociationJoins(val);
-    val = val.replace(/\b([A-Z][a-zA-Z0-9_]*)\.([A-Z][a-zA-Z0-9_]*)\b/g, (m, p1, p2) => (p1 + '$' + p2).toLowerCase());
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+String\s*\)/gi, 'CAST($1 AS VARCHAR)');
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+DateTime\s*\)/gi, 'CAST($1 AS TIMESTAMP)');
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+Integer\s*\)/gi, 'CAST($1 AS INT)');
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+Float\s*\)/gi, 'CAST($1 AS DOUBLE PRECISION)');
-    val = val.replace(/\[%CurrentDateTime%\]/gi, 'CURRENT_TIMESTAMP');
-    val = val.replace(/\[%BeginOfCurrentDay%\]/gi, "date_trunc('day', CURRENT_TIMESTAMP)");
-  } else {
-    // SQL -> OQL
-    val = val.replace(/\b([a-z0-9_]+)\$([a-z0-9_]+)\b/g, (m, p1, p2) => {
-      const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
-      return cap(p1) + '.' + cap(p2);
-    });
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+VARCHAR\s*\)/gi, 'CAST($1 AS String)');
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+TIMESTAMP\s*\)/gi, 'CAST($1 AS DateTime)');
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+INT\s*\)/gi, 'CAST($1 AS Integer)');
-    val = val.replace(/\bCAST\s*\(\s*(.*?)\s+AS\s+DOUBLE PRECISION\s*\)/gi, 'CAST($1 AS Float)');
-    val = val.replace(/\bCURRENT_TIMESTAMP\b/gi, '[%CurrentDateTime%]');
-    val = val.replace(/date_trunc\('day',\s*CURRENT_TIMESTAMP\)/gi, '[%BeginOfCurrentDay%]');
-  }
-
-  out.value = val;
+  const val = document.getElementById('oql-sql-input').value;
+  document.getElementById('oql-sql-output').value = !val.trim() ? '' : (dir === 'o2s' ? oqlToSql(val) : oqlFromSql(val));
 }
 
 // ── SQL Explain ────────────────────────────────────────────────────────────
@@ -575,6 +606,8 @@ window.visualizeSqlExplain = visualizeSqlExplain;
 
 // Exposed for scripts/parser-test.js (pure functions, no DOM).
 window.oqlTranslateAssociationJoins = oqlTranslateAssociationJoins;
+window.oqlToSql = oqlToSql;
+window.oqlFromSql = oqlFromSql;
 window.OQL_PATTERNS = OQL_PATTERNS;
 
 export function init() {

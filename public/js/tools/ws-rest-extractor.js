@@ -762,23 +762,16 @@ window.wsreSetTab = function(tabId, btn) {
   document.getElementById(tabId).style.display = 'block';
 };
 
-// Pretty-print a payload: JSON via JSON.parse/stringify, XML via the XML
-// Formatter's pure serializer (serializeXmlPretty). Falls back to the raw text.
+// Pretty-print a payload with the JSON and XML Formatters' own functions, which
+// keep its content as sent. Falls back to the raw text.
 function wsrePretty(text) {
   if (!text) return '';
   const t = text.trim();
   if (t[0] === '{' || t[0] === '[') {
-    try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { return text; }
+    try { return window.jsonDocText(t); } catch (e) { return text; }
   }
-  if (t[0] === '<' && typeof DOMParser !== 'undefined' && window.serializeXmlPretty) {
-    try {
-      const prologMatch = t.match(/^<\?xml[^?]*\?>/i);
-      const xml = prologMatch ? t.substring(prologMatch[0].length).trim() : t;
-      const doc = new DOMParser().parseFromString(xml, 'application/xml');
-      if (!doc.querySelector('parsererror')) {
-        return (prologMatch ? prologMatch[0] + '\n' : '') + window.serializeXmlPretty(doc.documentElement, 0);
-      }
-    } catch (e) { /* keep raw */ }
+  if (t[0] === '<' && typeof DOMParser !== 'undefined') {
+    try { return window.xmlDocText(t); } catch (e) { /* keep raw */ }
   }
   return text;
 }
@@ -793,15 +786,8 @@ function wsreHighlightBody(text) {
   if ((t[0] === '{' || t[0] === '[') && window.highlightJsonSimple) {
     try { JSON.parse(t); return { html: window.highlightJsonSimple(pretty), isXml: false }; } catch (e) { /* not JSON after all — fall through */ }
   }
-  if (t[0] === '<' && typeof DOMParser !== 'undefined' && window.renderXmlTree) {
-    try {
-      const prologMatch = t.match(/^<\?xml[^?]*\?>/i);
-      const xml = prologMatch ? t.substring(prologMatch[0].length).trim() : t;
-      const doc = new DOMParser().parseFromString(xml, 'application/xml');
-      if (!doc.querySelector('parsererror')) {
-        return { html: window.renderXmlTree(doc.documentElement, 0), isXml: true };
-      }
-    } catch (e) { /* not XML after all — fall through */ }
+  if (t[0] === '<' && typeof DOMParser !== 'undefined') {
+    try { return { html: window.xmlDocHtml(t), isXml: true }; } catch (e) { /* not XML after all — fall through */ }
   }
   return { html: window.escHtml ? window.escHtml(pretty) : pretty, isXml: false };
 }
@@ -1135,9 +1121,11 @@ window.wsreCopyMarkdown = function(btn) {
   });
 };
 
+// The body comes from the call, not from the pane: the XML tree there also holds
+// the folding arrows and a folded copy of every closing tag.
 window.wsreCopyContent = function(elementId, btn) {
-  const el = document.getElementById(elementId);
-  const text = el ? (el.textContent || el.innerText) : '';
+  const c = window._wsreSelectedCall;
+  const text = c ? wsrePretty(elementId === 'wsre-request-content' ? c.requestBody : c.responseBody) : '';
   if (text) {
     navigator.clipboard.writeText(text).then(() => {
       const oldHtml = btn.innerHTML;

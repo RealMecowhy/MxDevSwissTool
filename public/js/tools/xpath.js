@@ -116,10 +116,10 @@ function xpathToOql(xpath) {
   const notes = [];
   const rootAlias = 'e';
 
-  const rootMatch = text.match(/^\/\/([A-Za-z_]\w*)\.([A-Za-z_]\w*)/);
+  const rootMatch = text.match(/^(?:\/\/([A-Za-z_]\w*\.[A-Za-z_]\w*)|([A-Za-z_]\w*\.[A-Za-z_]\w*)(?=\s*\[))/);
   let fromEntity, bodyStart;
   if (rootMatch) {
-    fromEntity = rootMatch[1] + '.' + rootMatch[2];
+    fromEntity = rootMatch[1] || rootMatch[2];
     bodyStart = rootMatch[0].length;
   } else {
     fromEntity = '<Module.Entity>';
@@ -127,8 +127,12 @@ function xpathToOql(xpath) {
     notes.push("No root entity in the input (this tool accepts bare constraints like [Status = 'Active']) — replace <Module.Entity> below with the real entity.");
   }
 
-  // Top-level [...] blocks — XPath ANDs them together implicitly.
+  // Top-level [...] blocks — XPath ANDs them together implicitly. Anything else
+  // at the top level (`//A.Order[...]/A.Order_Customer/A.Customer[...]`) moves on
+  // to another entity: the blocks behind it are not about the root one, so the
+  // rest of the path is refused as a whole.
   const blocks = [];
+  let tail = '';
   {
     let depth = 0, cur = '';
     for (let i = bodyStart; i < text.length; i++) {
@@ -136,6 +140,7 @@ function xpathToOql(xpath) {
       if (c === '[') { if (depth === 0) cur = ''; else cur += c; depth++; continue; }
       if (c === ']') { depth--; if (depth === 0) blocks.push(cur); else cur += c; continue; }
       if (depth > 0) cur += c;
+      else if (/\S/.test(c)) { tail = text.slice(i).trim(); break; }
     }
   }
 
@@ -169,6 +174,13 @@ function xpathToOql(xpath) {
     return "association hop not translated — XPath does not name the target entity, but this app's OQL join syntax (alias/Module.Assoc/Module.Entity) requires it: `" + unmaskFrag(path) + '`';
   }
 
+  // A variable cannot be written into the LIKE pattern: '%$Search%' would look
+  // for the text "$Search".
+  function likeText(arg) {
+    const m = /^'([\s\S]*)'$/.exec(unmaskFrag(arg.trim()));
+    return m ? m[1] : null;
+  }
+
   function translateAtomic(expr) {
     const t = expr.trim();
     if (/^not\s*\(/i.test(t)) return { sql: null, note: 'not(...) condition not translated: `' + unmaskFrag(t) + '`' };
@@ -178,14 +190,16 @@ function xpathToOql(xpath) {
     if (m) {
       const col = translatePath(m[1].trim());
       if (col.hop) return { sql: null, note: hopNote(m[1].trim()) };
-      const raw = unmaskFrag(m[2].trim()).replace(/^'(.*)'$/, '$1');
+      const raw = likeText(m[2]);
+      if (raw === null) return { sql: null, note: 'contains() with a value that is not a text literal not translated: `' + unmaskFrag(t) + '`' };
       return { sql: col.ref + " LIKE '%" + raw + "%'" };
     }
     m = t.match(/^starts-with\(\s*([^,]+?)\s*,\s*(.+)\)$/i);
     if (m) {
       const col = translatePath(m[1].trim());
       if (col.hop) return { sql: null, note: hopNote(m[1].trim()) };
-      const raw = unmaskFrag(m[2].trim()).replace(/^'(.*)'$/, '$1');
+      const raw = likeText(m[2]);
+      if (raw === null) return { sql: null, note: 'starts-with() with a value that is not a text literal not translated: `' + unmaskFrag(t) + '`' };
       return { sql: col.ref + " LIKE '" + raw + "%'" };
     }
     m = t.match(/^(.+?)\s*(!=|>=|<=|=|>|<)\s*(.+)$/);
@@ -195,18 +209,30 @@ function xpathToOql(xpath) {
     return { sql: col.ref + ' ' + m[2] + ' ' + unmaskFrag(m[3].trim()) };
   }
 
+  // Notes go into `-- ` lines, so a condition that spans lines is put on one.
+  function refuse(note) {
+    note = note.replace(/\s+/g, ' ');
+    notes.push(note);
+    return '/* UNTRANSLATED: ' + note + " */ '#FIX_ME#'";
+  }
+
   const blockStrings = blocks.map(block => {
     const { exprs, joiners } = splitBoolean(block);
     const pieces = [];
     exprs.forEach((expr, idx) => {
       const r = translateAtomic(expr);
-      if (r.sql) { pieces.push(r.sql); }
-      else { notes.push(r.note); pieces.push('/* UNTRANSLATED: ' + r.note + " */ '#FIX_ME#'"); }
+      pieces.push(r.sql || refuse(r.note));
       if (idx < joiners.length) pieces.push(joiners[idx]);
     });
     const joined = pieces.join(' ');
     return exprs.length > 1 ? '(' + joined + ')' : joined;
   });
+
+  if (tail) {
+    blockStrings.push(refuse(rootMatch
+      ? 'the path goes on to another entity and is not translated, the query still selects ' + fromEntity + ': `' + unmaskFrag(tail) + '`'
+      : 'text outside [ ] not translated: `' + unmaskFrag(tail) + '`'));
+  }
 
   const whereClause = blockStrings.join(' AND ');
   let oql = 'SELECT * FROM ' + fromEntity + ' ' + rootAlias;
@@ -255,12 +281,15 @@ const XPATH_INDENT = '  ';
 function xpathTree(tokens) {
   const root = { type: 'seq', items: [] };
   const stack = [root];
+  let ws = false;
   for (let k = 0; k < tokens.length; k++) {
     const tk = tokens[k];
-    if (tk.t === 'ws') continue;
+    if (tk.t === 'ws') { ws = true; continue; }
+    tk.sp = ws;
+    ws = false;
     const top = stack[stack.length - 1];
     if (tk.v === '[' || tk.v === '(') {
-      const g = { type: 'group', open: tk.v, close: tk.v === '[' ? ']' : ')', items: [] };
+      const g = { type: 'group', open: tk.v, close: tk.v === '[' ? ']' : ')', sp: tk.sp, items: [] };
       top.items.push(g);
       stack.push(g);
     } else if (tk.v === ']' || tk.v === ')') {
@@ -276,7 +305,7 @@ function xpathTree(tokens) {
 
 function xpathFirstTok(node) {
   if (node.type === 'atom') return node.tk;
-  return { t: node.open === '[' ? 'bracket' : 'paren', v: node.open };
+  return { t: node.open === '[' ? 'bracket' : 'paren', v: node.open, sp: node.sp };
 }
 function xpathLastTok(node) {
   if (node.type === 'atom') return node.tk;
@@ -286,7 +315,8 @@ function xpathLastTok(node) {
 
 // One space between neighbouring tokens, except where XPath reads as one unit:
 // `//Entity`, a predicate binding to its path (`Customer[`), a call's parens
-// (`contains(`, `not(`), and the inside edges of a group.
+// (`contains(`, `not(`), and the inside edges of a group. A character the
+// tokenizer does not know (`*`, `-`) keeps the spacing it came with.
 function xpathNeedSpace(prev, next) {
   if (!prev) return false;
   if (next.v === ',') return false;
@@ -294,6 +324,7 @@ function xpathNeedSpace(prev, next) {
   if (next.v === '[') return false;
   if (prev.v === '/' || next.v === '/') return false;
   if (next.v === '(' && (prev.t === 'fn' || /^not$/i.test(prev.v))) return false;
+  if (prev.t === 'punct' || next.t === 'punct') return next.sp;
   return true;
 }
 
@@ -386,10 +417,10 @@ const XPATH_MATCHERS = [
   fvRe('ws', '[ \\t\\r\\n]+'),
   fvRe('str', "'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\""),
   fvRe('sysvar', '\\[%[^\\]]*%\\]'),
-  fvRe('num', '\\d+(?:\\.\\d+)?'),
+  fvRe('num', '-?\\d+(?:\\.\\d+)?'),
   fvWords('kw', ['and', 'or', 'not']),
   xpathFnCall,
-  fvRe('var', '@?[A-Za-z_][\\w.]*(?:\\/@?[A-Za-z_][\\w.]*)*'),
+  fvRe('var', '[@$]?[A-Za-z_][\\w.]*(?:\\/@?[A-Za-z_][\\w.]*)*'),
   fvRe('op', '!=|<=|>=|=|<|>'),
   fvRe('bracket', '[\\[\\]]'),
   fvRe('paren', '[()]'),
@@ -413,6 +444,7 @@ window.formatXPathClick = formatXPathClick;
 window.xpathHighlight = xpathHighlight;
 window.xpathDeepHops = xpathDeepHops;
 window.xpathToOql = xpathToOql;
+window.xpathFormat = xpathFormat;
 
 export function init() {
   if (typeof fvSetRehighlight === 'function') fvSetRehighlight('xpath-output', xpathHighlight);

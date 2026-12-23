@@ -545,10 +545,13 @@ const TOOLS_HELP = {
         <li>Formatting happens automatically upon data entry (you can also click the <em>Format</em> button). In case of syntax errors, the parser will indicate the exact line and cause of the problem.</li>
         <li>Use the interactive tree view on the right side to collapse and expand deeply nested objects or search for keys.</li>
         <li>Hover any <code>{</code> or <code>[</code> to highlight its matching <code>}</code> / <code>]</code> — handy for seeing where a deeply nested object or array ends.</li>
+        <li><strong>Copy</strong> gives you what the output pane shows: the indented text, or the one-line text after <strong>Minify</strong>.</li>
       </ol>
     `,
     interpretation: `
       <ul>
+        <li><strong>Your values stay as written:</strong> a long Mendix ID such as <code>17732923532771331</code> keeps every digit, <code>1.10</code> keeps its zero, and the keys keep their order. Many other JSON tools round such numbers without saying so.</li>
+        <li><strong>Duplicate key:</strong> this badge means that one object holds the same key twice. That is still valid JSON, but most parsers keep only the last value. Hover the badge to see where it is.</li>
         <li><strong>For beginners:</strong> Use this to create JSON snippets for Mendix Import/Export mappings. It helps visualize complex data structures.</li>
         <li><strong>Troubleshooting:</strong> If a REST call fails with a parsing error, paste the payload here. The validator will point exactly to the missing comma or bracket.</li>
       </ul>
@@ -562,12 +565,13 @@ const TOOLS_HELP = {
       <ol>
         <li>Paste raw XML code into the input field.</li>
         <li>Click <strong>Format XML</strong>. The tool will arrange tags with proper indentation and check if the document is well-formed.</li>
-        <li>You can explore the tag tree and copy the formatted XML code with one click. Hover any tag name to highlight its matching opening/closing tag — useful for pairing up long, deeply nested elements.</li>
+        <li>You can explore the tag tree and copy the formatted XML code with one click. Hover any tag name to highlight its matching opening/closing tag — useful for pairing up long, deeply nested elements. After <strong>Minify</strong>, <strong>Copy</strong> gives you the one-line text.</li>
         <li><strong>Query box (XPath):</strong> type a <strong>W3C XPath 1.0</strong> expression (e.g. <code>//Shipment[Status='InTransit']</code>) to structurally search the document — matching nodes are highlighted, with ↑/↓ to step through them. This is the standard XPath language built for XML documents; it is <em>not</em> the Mendix XPath dialect from the separate <strong>XPath Formatter</strong> tool, which formats database entity constraints and has nothing to do with XML.</li>
       </ol>
     `,
     interpretation: `
       <ul>
+        <li><strong>Only the layout changes:</strong> the declaration, the DOCTYPE and escaped characters (<code>&amp;amp;</code>, <code>&amp;lt;</code>) stay. An element that holds text or CDATA is kept exactly as written, because a line break added there would become part of its value.</li>
         <li><strong>For beginners:</strong> XML is very strict. A missing closing tag breaks everything. Use this to find structural errors in SOAP responses.</li>
         <li><strong>Mendix Namespaces:</strong> Watch out for namespaces (e.g., <code>xmlns:xsi</code>). They often cause issues during Mendix XML import mappings if not defined correctly.</li>
       </ul>
@@ -616,7 +620,7 @@ const TOOLS_HELP = {
       <ol>
         <li>Paste a raw, one-line compressed SQL query into the text field — it formats live as you type.</li>
         <li>Keywords such as <code>SELECT</code>, <code>FROM</code>, <code>JOIN</code>, <code>WHERE</code> move to new lines; <code>SELECT</code>/<code>GROUP BY</code>/<code>ORDER BY</code> columns split one per line.</li>
-        <li><strong>Indent</strong> (2 or 4 spaces) and <strong>Keywords</strong> case (UPPER / lower / As-Is) in the toolbar control the output style.</li>
+        <li><strong>Indent</strong> (2 or 4 spaces) and <strong>Keywords</strong> case (UPPER / lower / As-Is) in the toolbar control the output style. Names and text values are never changed, and a <code>--</code> comment stays with its line. <strong>Minify</strong> turns <code>--</code> comments into <code>/* */</code>, because on one line they would hide the rest of the query.</li>
         <li>Keywords, functions (<code>SUM</code>, <code>COUNT</code>…), operators, column paths, strings and numbers each get their own colour. Hover any parenthesis to light up its matching partner.</li>
         <li><strong>Edit</strong> turns the formatted output into an editable field so you can tweak it before <strong>Copy</strong>; toggle back to a highlighted view at any time.</li>
         <li><strong>Analyze in Query Intelligence</strong> copies a ready-to-run <code>EXPLAIN ANALYZE &lt;your query&gt;</code> to the clipboard and jumps to the Query Intelligence Suite's Explain tab — run it against your database, then paste the resulting plan there.</li>
@@ -646,7 +650,7 @@ const TOOLS_HELP = {
     interpretation: `
       <ul>
         <li><strong>Why indentation, not just line breaks:</strong> a deeply nested <code>if</code> chain is where copy-paste mistakes hide — seeing the nesting as indentation, and hovering an <code>if</code> to highlight its own <code>else</code>, makes it obvious which <code>else</code> belongs to which <code>if</code>.</li>
-        <li><strong>String literals are never touched:</strong> a keyword sitting inside a quoted string (e.g. <code>'this is then that'</code>) is protected from being read as code — the same string/comment-safe engine the SQL and OQL formatters use.</li>
+        <li><strong>String literals are never touched:</strong> a keyword sitting inside a quoted string (e.g. <code>'this is then that'</code>) is protected from being read as code. Names such as <code>Sales.OrderStatus.Open</code>, <code>$Order/Sales.Order_Customer</code> and <code>@Sales.MaxDiscount</code> stay in one piece, and so do comments (<code>//</code> and <code>/* */</code>).</li>
       </ul>
     `
   },
@@ -768,7 +772,7 @@ const TOOLS_HELP = {
     `,
     interpretation: `
       <ul>
-        <li><strong>Approximate translation:</strong> This tool performs token-level substitution (entity paths <code>Module.Entity</code> &harr; <code>module$entity</code>, CAST type names, and system tokens like <code>[%CurrentDateTime%]</code>). It does <strong>not</strong> convert Mendix association traversals into SQL JOINs. Always review the output before running it against a real database.</li>
+        <li><strong>Approximate translation:</strong> This tool performs token-level substitution (entity paths <code>Module.Entity</code> &harr; <code>module$entity</code>, CAST type names, and system tokens like <code>[%CurrentDateTime%]</code>). Table aliases, text values and comments are left alone. An association in a <code>JOIN</code> becomes a SQL JOIN with a comment that asks you to check the foreign key column; an association path anywhere else is <strong>not</strong> converted. Always review the output before running it against a real database.</li>
         <li><strong>For beginners:</strong> Helps bridge the gap between database admin tools (SQL) and Mendix logic (OQL).</li>
         <li><strong>Migration:</strong> Useful as a starting point when migrating pure SQL queries into Mendix OQL reporting datasets.</li>
       </ul>

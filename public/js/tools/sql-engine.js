@@ -20,6 +20,10 @@
 // parentheses inside code are still visible there, only string/comment
 // content has been replaced by an opaque, paren-free token.
 //
+// Formatting moves whitespace and keyword case, nothing else. A `--` comment is
+// the one place where whitespace has a meaning — it runs to the end of the line
+// — so sqeBreakAfterLineComments gives every line comment its line end back.
+//
 // Pure: attaches to window/self so scripts/parser-test.js exercises it in
 // plain Node.
 // =========================================================================
@@ -34,7 +38,8 @@ const SQE_MARK = String.fromCharCode(0);
 // Pulls every string literal ('...'/"...", doubled-quote escape honoured) and
 // every comment (`--` to end of line, `/* ... */`) out of `text`, replacing
 // each with an opaque a NUL-delimited placeholder. Returns the masked text and
-// the list of extracted tokens (in order, index-addressable).
+// the list of extracted tokens (in order, index-addressable). A `--` comment is
+// marked `line`, and `trailing` when code stands before it on the same line.
 function sqeMask(text) {
   const s = String(text == null ? '' : text);
   const tokens = [];
@@ -58,7 +63,8 @@ function sqeMask(text) {
     if (c === '-' && s[i + 1] === '-') {
       let j = i;
       while (j < s.length && s[j] !== '\n') j++;
-      tokens.push({ type: 'comment', raw: s.slice(i, j) });
+      const before = s.slice(s.lastIndexOf('\n', i) + 1, i);
+      tokens.push({ type: 'comment', raw: s.slice(i, j), line: true, trailing: /\S/.test(before) });
       out += SQE_MARK + (tokens.length - 1) + SQE_MARK;
       i = j;
       continue;
@@ -91,8 +97,9 @@ function sqeUnmask(text, tokens, wrap) {
 
 // Splits `text` on `sep` (default ',') only at paren depth 0. Call this on
 // MASKED text — real string/comment content never reaches it, so a comma
-// inside a literal can't be mistaken for a list separator.
-function sqeSplitTopLevel(text, sep) {
+// inside a literal can't be mistaken for a list separator. Empty parts are
+// dropped unless `keepEmpty` is set.
+function sqeSplitTopLevel(text, sep, keepEmpty) {
   sep = sep || ',';
   const s = String(text == null ? '' : text);
   const parts = [];
@@ -105,15 +112,17 @@ function sqeSplitTopLevel(text, sep) {
     cur += c;
   }
   parts.push(cur);
-  return parts.map(function (p) { return p.trim(); }).filter(function (p) { return p.length; });
+  return parts.map(function (p) { return p.trim(); }).filter(function (p) { return keepEmpty || p.length; });
 }
 
 // ── keyword-driven line breaking (operates on masked text) ────────────────
 
+// A word after `.` or next to `$` is part of a name — `o.offset`, `sales$set` —
+// not a keyword.
 function sqeKeywordRegex(list) {
   const alts = list.slice().sort(function (a, b) { return b.length - a.length; })
     .map(function (k) { return k.replace(/ /g, '\\s+'); });
-  return new RegExp('\\b(' + alts.join('|') + ')\\b', 'gi');
+  return new RegExp('(?<![.$])\\b(' + alts.join('|') + ')\\b(?!\\$)', 'gi');
 }
 
 // Like `text.replace(regex, replacer)`, but `replacer` only runs on a match
@@ -148,7 +157,7 @@ const SQE_SUBMARK = String.fromCharCode(2);
 // depth-0 only, so a parenthesized group — function args (SUM(x)), a type param
 // (VARCHAR(10)), an IN value-list, a grouped AND/OR condition — stays on one
 // line and never has its closing paren misplaced.
-function sqeFlatFormat(masked, opts) {
+function sqeFlatFormat(masked, tokens, opts) {
   const indent = ' '.repeat(opts.indentSize > 0 ? opts.indentSize : 2);
   const kwCase = opts.keywordCase || 'upper';
   function applyCase(m) {
@@ -172,8 +181,7 @@ function sqeFlatFormat(masked, opts) {
         const re = new RegExp('^(' + opts.listKeywords[k].replace(/ /g, '\\s+') + ')\\s+', 'i');
         const m = line.match(re);
         if (m) {
-          const items = sqeSplitTopLevel(line.slice(m[0].length), ',');
-          return m[1] + '\n' + indent + items.join(',\n' + indent);
+          return m[1] + '\n' + indent + sqeListItems(line.slice(m[0].length), tokens).join('\n' + indent);
         }
       }
       return line;
@@ -186,6 +194,49 @@ function sqeFlatFormat(masked, opts) {
   return res.split('\n').map(function (l) { return l.replace(/[ \t]+$/, ''); }).join('\n');
 }
 
+// One line per list item, each with its own comma. In `a, -- the id` the comment
+// stands after the comma but describes `a`, so it stays on that line.
+function sqeListItems(text, tokens) {
+  const parts = sqeSplitTopLevel(text, ',', true);
+  const lead = new RegExp('^' + SQE_MARK + '(\\d+)' + SQE_MARK + '\\s*');
+  return parts.map(function (part, k) {
+    if (k > 0) {
+      const own = part.match(lead);
+      if (own && tokens[Number(own[1])].trailing) part = part.slice(own[0].length);
+    }
+    if (k === parts.length - 1) return part;
+    const next = parts[k + 1].match(lead);
+    return part + ',' + (next && tokens[Number(next[1])].trailing ? ' ' + next[0].trim() : '');
+  }).filter(Boolean);
+}
+
+// Ends the line after every `--` comment that has code behind it. A comma that
+// follows the comment moves in front of it (`c -- third` + `,` → `c, -- third`).
+function sqeBreakAfterLineComments(text, tokens, indent) {
+  const re = new RegExp(SQE_MARK + '(\\d+)' + SQE_MARK, 'g');
+  return text.split('\n').map(function (line) {
+    const pad = line.match(/^\s*/)[0];
+    const out = [];
+    let cur = line, m;
+    re.lastIndex = 0;
+    while ((m = re.exec(cur)) !== null) {
+      if (!tokens[Number(m[1])].line) continue;
+      let head = cur.slice(0, m.index);
+      let rest = cur.slice(re.lastIndex).trim();
+      if (rest[0] === ',') {
+        head = head.replace(/\s+$/, '') + ', ';
+        rest = rest.slice(1).trim();
+      }
+      if (!rest) { cur = head + m[0]; break; }
+      out.push(head + m[0]);
+      cur = pad + (out.some(function (l) { return l.replace(re, '').trim(); }) ? indent : '') + rest;
+      re.lastIndex = 0;
+    }
+    out.push(cur);
+    return out.join('\n');
+  }).join('\n');
+}
+
 // Pulls each SUBQUERY — a parenthesized group whose content begins with SELECT
 // — out to an opaque placeholder before the flat pass runs, so the surrounding
 // query formats without it, and it can be formatted on its own and re-indented
@@ -195,6 +246,8 @@ function sqeFlatFormat(masked, opts) {
 function sqeExtractSubqueries(s) {
   let out = '', i = 0;
   const subs = [];
+  // A comment may stand between the paren and SELECT.
+  const subqueryStart = new RegExp('^(?:\\s|' + SQE_MARK + '\\d+' + SQE_MARK + ')*select\\b', 'i');
   while (i < s.length) {
     if (s[i] === '(') {
       let depth = 0, j = i;
@@ -203,7 +256,7 @@ function sqeExtractSubqueries(s) {
         else if (s[j] === ')') { depth--; if (depth === 0) break; }
       }
       const content = s.slice(i + 1, j);
-      if (depth === 0 && /^\s*select\b/i.test(content)) {
+      if (depth === 0 && subqueryStart.test(content)) {
         subs.push(content);
         out += SQE_SUBMARK + (subs.length - 1) + SQE_SUBMARK;
         i = j + 1;
@@ -220,25 +273,28 @@ function sqeExtractSubqueries(s) {
 // the same way and indented one level past the line the call sits on. So
 // `AND c.ID IN (SELECT …)` opens the paren on its clause line, lays the inner
 // SELECT/FROM/WHERE out below it, and closes the paren back at the clause indent.
-function sqeFormatRec(masked, opts) {
+// A line can call more than one subquery (`WITH a AS (…), b AS (…)`), so what
+// follows the closing paren goes through the same expansion.
+function sqeFormatRec(masked, tokens, opts) {
   const extracted = sqeExtractSubqueries(masked);
-  const flat = sqeFlatFormat(extracted.text, opts);
+  const flat = sqeFlatFormat(extracted.text, tokens, opts);
   if (!extracted.subs.length) return flat;
   const indent = ' '.repeat(opts.indentSize > 0 ? opts.indentSize : 2);
   const phRe = new RegExp(SQE_SUBMARK + '(\\d+)' + SQE_SUBMARK);
   const outLines = [];
   flat.split('\n').forEach(function (line) {
-    const m = line.match(phRe);
-    if (!m) { outLines.push(line); return; }
     const lineIndent = (line.match(/^\s*/) || [''])[0];
-    const before = line.slice(0, m.index).replace(/\s+$/, '');
-    const after = line.slice(m.index + m[0].length);
-    const innerIndent = lineIndent + indent;
-    const inner = sqeFormatRec(extracted.subs[Number(m[1])], opts).split('\n')
-      .map(function (l) { return innerIndent + l; });
-    outLines.push(before.length ? before + ' (' : lineIndent + '(');
-    Array.prototype.push.apply(outLines, inner);
-    outLines.push(lineIndent + ')' + after);
+    let m;
+    while ((m = line.match(phRe))) {
+      const before = line.slice(0, m.index).replace(/\s+$/, '');
+      const innerIndent = lineIndent + indent;
+      const inner = sqeFormatRec(extracted.subs[Number(m[1])], tokens, opts).split('\n')
+        .map(function (l) { return innerIndent + l; });
+      outLines.push(before.length ? before + ' (' : lineIndent + '(');
+      Array.prototype.push.apply(outLines, inner);
+      line = lineIndent + ')' + line.slice(m.index + m[0].length);
+    }
+    outLines.push(line);
   });
   return outLines.join('\n');
 }
@@ -250,14 +306,36 @@ function sqeFormatRec(masked, opts) {
 function sqePrettify(text, opts) {
   opts = opts || {};
   const masked = sqeMask(text);
-  const formatted = sqeFormatRec(masked.masked, opts);
-  return sqeUnmask(formatted, masked.tokens).trim();
+  const formatted = sqeFormatRec(masked.masked, masked.tokens, opts);
+  const indent = ' '.repeat(opts.indentSize > 0 ? opts.indentSize : 2);
+  return sqeUnmask(sqeBreakAfterLineComments(formatted, masked.tokens, indent), masked.tokens).trim();
+}
+
+// The whole query on one line. A `--` comment would swallow everything behind
+// it there, so it becomes a block comment.
+function sqeMinify(text) {
+  const masked = sqeMask(text);
+  return sqeUnmask(masked.masked.replace(/\s+/g, ' ').trim(), masked.tokens, function (t) {
+    if (!t.line) return t.raw;
+    return '/* ' + t.raw.slice(2).replace(/\*\//g, '* /').replace(/\/\*/g, '/ *').trim() + ' */';
+  });
+}
+
+// Ends a query with `;`, on a line of its own when the query ends with a `--`
+// comment that would swallow it.
+function sqeTerminate(sql) {
+  const query = String(sql).trim().replace(/\s*;$/, '');
+  const masked = sqeMask(query);
+  const last = masked.tokens[masked.tokens.length - 1];
+  return query + (last && last.line && masked.masked.endsWith(SQE_MARK) ? '\n;' : ';');
 }
 
 SQE_GLOBAL.sqeMask = sqeMask;
 SQE_GLOBAL.sqeUnmask = sqeUnmask;
 SQE_GLOBAL.sqeSplitTopLevel = sqeSplitTopLevel;
 SQE_GLOBAL.sqePrettify = sqePrettify;
+SQE_GLOBAL.sqeMinify = sqeMinify;
+SQE_GLOBAL.sqeTerminate = sqeTerminate;
 // Exposed so a caller's own highlight regexes (sql.js, query-intelligence.js) can
 // build the same lookbehind/lookahead guard against matching a placeholder's
 // digit run, without hardcoding the marker character themselves.
