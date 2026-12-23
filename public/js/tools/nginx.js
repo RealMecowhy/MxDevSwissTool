@@ -4,6 +4,7 @@ window.nginxLoadedText = null;
 window.nginxErrorLoadedText = null;
 window.nginxParsedLogs = [];
 window.nginxErrorParsedLogs = [];
+window.nginxAccessScanned = 0; // lines with content in the access log, readable or not
 window.nginxActiveTab = 'access';
 
 // access/error/correlator — three top-level tabs sharing one active/inactive
@@ -75,11 +76,9 @@ async function nginxStreamParseFile(file, isGz, type, parseLineFn, onProgress) {
     const line = raw.trim();
     if (!line) return;
     const parsed = parseLineFn(line);
-    if (type === 'error') {
-      scanned++;
-      if (parsed) matched++;
-      else if (!sample) sample = line;
-    }
+    scanned++;
+    if (parsed) matched++;
+    else if (!sample) sample = line;
     if (parsed) {
       parsed.hourStr = nginxDeriveHourStr(parsed.date);
       records.push(parsed);
@@ -183,6 +182,7 @@ async function nginxLoadFilesFromInput(files, type = 'access') {
 
       if (type === 'access') {
         window.nginxParsedLogs = result.records;
+        window.nginxAccessScanned = result.scanned;
       } else {
         window.nginxErrorParsedLogs = result.records;
         window.nginxErrorScanned = result.scanned;
@@ -439,12 +439,14 @@ function nginxUniqueIpsPerUrl(records) {
 
 function nginxGetOS(ua) {
   if (!ua || ua === '-') return 'Unknown';
-  if (/windows/i.test(ua)) return 'Windows';
-  if (/mac os/i.test(ua)) return 'Mac OS';
-  if (/linux/i.test(ua)) return 'Linux';
-  if (/android/i.test(ua)) return 'Android';
-  if (/iphone|ipad/i.test(ua)) return 'iOS';
+  // The narrow name first: Googlebot says "Linux; Android", Android says "Linux" and an
+  // iPhone says "like Mac OS X".
   if (/bot|crawl|spider/i.test(ua)) return 'Bot/Crawler';
+  if (/windows/i.test(ua)) return 'Windows';
+  if (/iphone|ipad/i.test(ua)) return 'iOS';
+  if (/mac os/i.test(ua)) return 'Mac OS';
+  if (/android/i.test(ua)) return 'Android';
+  if (/linux/i.test(ua)) return 'Linux';
   return 'Other';
 }
 
@@ -457,10 +459,11 @@ function nginxFormatBytes(bytes) {
 }
 
 window.nginxParsedLogs = [];
-window.nginxFilter = { hour: null, ip: null, url: null };
+// url: the address as logged; path: without the query string, as the 404 list shows it.
+window.nginxFilter = { hour: null, ip: null, url: null, path: null };
 
 function nginxClearFilters(skipHistory = false) {
-  window.nginxFilter = { hour: null, ip: null, url: null };
+  window.nginxFilter = { hour: null, ip: null, url: null, path: null };
   if (!skipHistory) {
     history.pushState({ nginxFilterState: { ...window.nginxFilter } }, "");
   }
@@ -471,7 +474,8 @@ function nginxClearFilters(skipHistory = false) {
 function nginxClearData() {
   window.nginxLoadedText = null;
   window.nginxParsedLogs = [];
-  window.nginxFilter = { hour: null, ip: null, url: null };
+  window.nginxAccessScanned = 0;
+  window.nginxFilter = { hour: null, ip: null, url: null, path: null };
   // The filtered lists feed the Incident Report; the date lists name the days of
   // the cleared file and would filter the next one.
   Object.assign(window.nxStreamState, { accessFiltered: [], errorFiltered: [], accessVisible: 0, errorVisible: 0 });
@@ -521,10 +525,12 @@ async function nginxAnalyzeLogs() {
   if (input !== '[PRE-PARSED]') {
     const lines = input.split('\n');
     window.nginxParsedLogs = [];
+    window.nginxAccessScanned = 0;
     
     lines.forEach(line => {
       line = line.trim();
       if (!line) return;
+      window.nginxAccessScanned++;
       const parsed = nginxParseLine(line);
       if (parsed) {
         let hourStr = 'Unknown';
@@ -544,9 +550,22 @@ async function nginxAnalyzeLogs() {
     });
   }
 
-  history.replaceState({ nginxFilterState: { hour: null, ip: null, url: null } }, "");
-  window.nginxFilter = { hour: null, ip: null, url: null };
+  history.replaceState({ nginxFilterState: { hour: null, ip: null, url: null, path: null } }, "");
+  window.nginxFilter = { hour: null, ip: null, url: null, path: null };
   nginxApplyStreamFilters('access');
+}
+
+// Country of a client address. Every filter change draws the tables again, so an address is
+// sent out once per session; a failed request is tried again next time.
+const nginxGeoCache = new Map();
+function nginxGeoLookup(ip) {
+  if (!nginxGeoCache.has(ip)) {
+    nginxGeoCache.set(ip, fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`)
+      .then(r => r.ok ? r.json() : null)
+      .catch(() => null)
+      .then(geo => { if (!geo) nginxGeoCache.delete(ip); return geo; }));
+  }
+  return nginxGeoCache.get(ip);
 }
 
 async function nginxAggregateAndRender() {
@@ -563,13 +582,14 @@ async function nginxAggregateAndRender() {
   if (window.nginxFilter.hour) filteredLogs = filteredLogs.filter(l => l.hourStr === window.nginxFilter.hour);
   if (window.nginxFilter.ip) filteredLogs = filteredLogs.filter(l => l.ip === window.nginxFilter.ip);
   if (window.nginxFilter.url) filteredLogs = filteredLogs.filter(l => l.url === window.nginxFilter.url);
+  if (window.nginxFilter.path) filteredLogs = filteredLogs.filter(l => String(l.url).replace(/\?.*/, '') === window.nginxFilter.path);
 
   const filterContainer = document.getElementById('nx-filters-container');
   const activeFiltersDiv = document.getElementById('nx-active-filters');
   activeFiltersDiv.innerHTML = '';
   let hasFilters = false;
   
-  ['hour', 'ip', 'url'].forEach(key => {
+  ['hour', 'ip', 'url', 'path'].forEach(key => {
     if (window.nginxFilter[key]) {
       hasFilters = true;
       activeFiltersDiv.innerHTML += `<div style="background:var(--info);color:white;padding:4px 10px;border-radius:12px;font-size:0.75rem;display:flex;align-items:center;gap:6px">
@@ -619,7 +639,11 @@ async function nginxAggregateAndRender() {
   document.getElementById('nx-unique-ips').textContent = window.mtFmtInt(Object.keys(stats.ips).length);
   document.getElementById('nx-bandwidth').textContent = nginxFormatBytes(stats.bytes);
   document.getElementById('nx-errors').textContent = window.mtFmtInt(stats.errors);
-  document.getElementById('nx-success-rate').textContent = window.nginxParsedLogs.length > 0 ? Math.round((stats.total / window.nginxParsedLogs.length) * 100) + '%' : '0%';
+  // Of the lines in the file, not of the filtered ones. Rounded down: 100% means all.
+  const scanned = window.nginxAccessScanned;
+  const rateEl = document.getElementById('nx-success-rate');
+  rateEl.textContent = scanned ? Math.floor(window.nginxParsedLogs.length / scanned * 1000) / 10 + '%' : '0%';
+  rateEl.title = window.mtFmtInt(window.nginxParsedLogs.length) + ' of ' + window.mtFmtInt(scanned) + ' lines read as requests';
   
   const sortedHours = Object.entries(stats.hours).sort((a,b) => a[0].localeCompare(b[0]));
   if (sortedHours.length > 0) {
@@ -755,7 +779,7 @@ async function nginxAggregateAndRender() {
   // the only bucket the developer can fix, and on a public app they are heavily
   // outnumbered by scanner probes, which is exactly how they used to get missed.
   const n404Row = (p, tag, tagColor) =>
-    `<tr><td style="padding:4px 8px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:var(--info);text-decoration:underline" title="${window.escHtml(p.path)} — ${window.escHtml(p.reason)}" onclick="nginxSetFilter('url', ${jsArg(p.path)})">${window.escHtml(p.path)}</td>` +
+    `<tr><td style="padding:4px 8px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;color:var(--info);text-decoration:underline" title="${window.escHtml(p.path)} — ${window.escHtml(p.reason)}" onclick="nginxSetFilter('path', ${jsArg(p.path)})">${window.escHtml(p.path)}</td>` +
     `<td style="padding:4px 8px"><span style="color:${tagColor};font-size:0.7rem;text-transform:uppercase;letter-spacing:0.03em">${tag}</span> ${window.mtFmtInt(p.hits)}</td></tr>`;
   const appPaths = traffic.app.paths.slice(0, 10);
   const fillPaths = traffic.scanner.paths.slice(0, Math.max(0, 10 - appPaths.length));
@@ -807,13 +831,10 @@ async function nginxAggregateAndRender() {
       });
     } else {
       try {
-        const results = await Promise.all(ipsToFetch.map(ip =>
-          fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`)
-            .then(r => r.ok ? r.json() : null)
-            .catch(() => null)
-        ));
+        const cells = ipsToFetch.map((_, i) => document.getElementById(`nx-geo-${i}`));
+        const results = await Promise.all(ipsToFetch.map(nginxGeoLookup));
         results.forEach((geo, i) => {
-          const el = document.getElementById(`nx-geo-${i}`);
+          const el = cells[i];
           if (el) {
             if (geo && geo.country) el.textContent = geo.country + (geo.city ? ` (${geo.city})` : '');
             else el.textContent = 'Unknown';
@@ -826,10 +847,6 @@ async function nginxAggregateAndRender() {
         });
       }
     }
-  }
-  
-  if (document.getElementById('nx-access-tab-stream') && document.getElementById('nx-access-tab-stream').classList.contains('active')) {
-    nginxApplyStreamFilters('access');
   }
   
   hideLoader();
@@ -852,7 +869,7 @@ window.addEventListener('popstate', function(e) {
       showLoader('Filtering...');
       setTimeout(() => nginxAggregateAndRender(), 50);
     } else {
-      window.nginxFilter = { hour: null, ip: null, url: null };
+      window.nginxFilter = { hour: null, ip: null, url: null, path: null };
       showLoader('Re-analyzing...');
       setTimeout(() => nginxAggregateAndRender(), 50);
     }
@@ -1056,6 +1073,19 @@ async function nginxAggregateAndRenderErrorLog() {
     return `<tr><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)">${window.escHtml(entry[0])}</td><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)" id="nx-err-geo-${i}">...</td><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)">${window.mtFmtInt(entry[1])}</td></tr>`;
   }).join('');
   
+  const topMsgs = Object.entries(messagesMap).sort((a,b) => b[1]-a[1]).slice(0, 10);
+  document.querySelector('#nx-err-msg-table tbody').innerHTML = topMsgs.map(entry => {
+    const msg = entry[0].replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<tr><td style="padding:var(--sp-2);border-bottom:1px solid var(--border);word-break:break-all">${msg}</td><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)">${window.mtFmtInt(entry[1])}</td></tr>`;
+  }).join('');
+  
+  const topReqs = Object.entries(requestsMap).sort((a,b) => b[1]-a[1]).slice(0, 10);
+  document.querySelector('#nx-err-req-table tbody').innerHTML = topReqs.map(entry => {
+    const req = entry[0].replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<tr><td style="padding:var(--sp-2);border-bottom:1px solid var(--border);word-break:break-all">${req}</td><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)">${window.mtFmtInt(entry[1])}</td></tr>`;
+  }).join('');
+  
+  // Last: the lookup waits for the network, and by then a newer filter may have drawn the tables.
   const geoToggle = document.getElementById('nx-err-geoip-toggle');
   if (geoToggle && !geoToggle.checked) {
     ipsToFetch.forEach((_, i) => {
@@ -1064,13 +1094,10 @@ async function nginxAggregateAndRenderErrorLog() {
     });
   } else {
     try {
-      const results = await Promise.all(ipsToFetch.map(ip =>
-        fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`)
-          .then(r => r.ok ? r.json() : null)
-          .catch(() => null)
-      ));
+      const cells = ipsToFetch.map((_, i) => document.getElementById(`nx-err-geo-${i}`));
+      const results = await Promise.all(ipsToFetch.map(nginxGeoLookup));
       results.forEach((geo, i) => {
-        const el = document.getElementById(`nx-err-geo-${i}`);
+        const el = cells[i];
         if (el) {
           if (geo && geo.country) el.textContent = geo.country + (geo.city ? ` (${geo.city})` : '');
           else el.textContent = 'Unknown';
@@ -1084,23 +1111,7 @@ async function nginxAggregateAndRenderErrorLog() {
       });
     }
   }
-  
-  const topMsgs = Object.entries(messagesMap).sort((a,b) => b[1]-a[1]).slice(0, 10);
-  document.querySelector('#nx-err-msg-table tbody').innerHTML = topMsgs.map(entry => {
-    const msg = entry[0].replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    return `<tr><td style="padding:var(--sp-2);border-bottom:1px solid var(--border);word-break:break-all">${msg}</td><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)">${window.mtFmtInt(entry[1])}</td></tr>`;
-  }).join('');
-  
-  const topReqs = Object.entries(requestsMap).sort((a,b) => b[1]-a[1]).slice(0, 10);
-  document.querySelector('#nx-err-req-table tbody').innerHTML = topReqs.map(entry => {
-    const req = entry[0].replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    return `<tr><td style="padding:var(--sp-2);border-bottom:1px solid var(--border);word-break:break-all">${req}</td><td style="padding:var(--sp-2);border-bottom:1px solid var(--border)">${window.mtFmtInt(entry[1])}</td></tr>`;
-  }).join('');
-  
-  if (document.getElementById('nx-error-tab-stream') && document.getElementById('nx-error-tab-stream').classList.contains('active')) {
-    nginxApplyStreamFilters('error');
-  }
-  
+
   hideLoader();
 }
 
@@ -1121,6 +1132,7 @@ window.nginxSendToAnonymizer = nginxSendToAnonymizer;
 // Exposed for scripts/parser-test.js (pure functions, no DOM).
 window.nginxUniqueIpsPerUrl = nginxUniqueIpsPerUrl;
 window.nginxClassifyTraffic = nginxClassifyTraffic;
+window.nginxGetOS = nginxGetOS;
 window.nginxDeriveHourStr = nginxDeriveHourStr;
 window.nginxStreamParseFile = nginxStreamParseFile;
 window.NGINX_WORKER_THRESHOLD = NGINX_WORKER_THRESHOLD;

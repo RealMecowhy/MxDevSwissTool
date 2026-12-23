@@ -14,6 +14,47 @@ Dates are release dates where a release exists, commit dates otherwise.
 
 ---
 
+## v1.80.0 — 2026-12-23
+
+**Logs: results you can rely on, and a search that does not freeze.**
+
+### Added
+
+- **Logs of Mendix on Kubernetes in JSON format** (`runtimeLogFormatType: json`)
+  are read in all log tools, also from `kubectl logs --timestamps` and inside a
+  Grafana export. They used to be taken for a CSV, with levels such as
+  `{NODE:M2EE`.
+
+### Fixed
+
+- **A file that is not a log is named as such.** Any CSV, JSON or text used to
+  give garbage rows. A log that starts with 50 or more lines of a stack trace is
+  no longer shown as empty.
+- **Log Viewer: typing in the search box no longer freezes the page.** On a 66 MB
+  log every letter took up to 1.5 s. The filter now runs when you pause, and one
+  very long message no longer slows down the whole list.
+- **Log Viewer: Export Filtered of a Studio Pro log keeps its dates.** Opened
+  again, 5 September became 9 May. The export is a `.csv` with the original rows.
+- **Log Viewer: merged files are in the right order** when one of them is a Studio
+  Pro export or carries a time zone offset.
+- **Log Viewer: a click on a slow query shows as many rows as the card counts.**
+  It showed none when the SQL had several lines.
+- **REST & WS Extractor: one request without a response no longer shifts all the
+  later ones.** Fast calls showed a minute, and a status 500 stood at the wrong
+  call. This holds for outgoing and incoming REST calls.
+- **Microflow Tracer: a sub-microflow without an end in the log** no longer takes
+  over the next steps of the microflow that called it.
+- **Nginx: the Log Stream no longer reloads itself in a loop.** The list jumped to
+  the top, and with IP Geolocation on the client addresses were sent out again
+  and again. Each address is now sent once per session.
+- **Nginx: a click on a path in the 404 table** includes its requests with a query
+  string. "Parsed Successfully" counts the lines that could not be read. Android,
+  iPhone and bots are no longer counted as Linux or Mac OS.
+- **Timeline Correlator: large logs** no longer end with "Maximum call stack size
+  exceeded".
+
+---
+
 ## v1.79.0 — 2026-12-23
 
 **The update and the local bridge no longer get stuck.** Fixes only.

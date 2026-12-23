@@ -1710,6 +1710,107 @@ async function run() {
     eq('Log Viewer: ...dropped over an open log it says why nothing changed', shown.errorOverLog, 'log, 1 toast');
     eq('Log Viewer: ...and is not passed over when it comes first', shown.errorThenLog, 'log, 1 toast');
 
+    console.log('\nLogs: search, slow queries, export and Nginx filters');
+    const logs47 = await page.evaluate(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const until = async f => { for (let i = 0; i < 200 && !f(); i++) await wait(25); };
+      const out = {};
+      const rows = () => document.querySelectorAll('#log-virtual-list .log-row').length;
+      const slow = (n, id) => 'Warning,09/05/2026 10:00:0' + n + ',ConnectionBus_Queries,"Query executed in 2 seconds and 5 milliseconds: SELECT ""a"".""id""\n FROM ""m$a"" ""a""\n WHERE ""a"".""id"" = ' + id + '",\n';
+      const csv = 'Type,TimeStamp,LogNode,Message,Cause\n' + slow(1, 11) + slow(2, 22) +
+        'Warning,09/05/2026 10:00:03,ConnectionBus_Queries,"Query executed in 900 milliseconds: SELECT 1",\nInfo,09/05/2026 10:00:04,Core,tick,\n';
+      window.navigate('log-viewer', null);
+      window.logClear();
+      window.logLoadText(csv, 'studio.csv');
+      window.logSetTab('insights', null);
+      const item = Array.from(document.querySelectorAll('.log-insights-item')).find(e => /worst 2 s/.test(e.textContent));
+      out.card = item.querySelector('.log-insights-item-count').textContent;
+      item.click();
+      out.slowRows = rows() + ' rows, banner ' + document.getElementById('log-sig-filter-banner').style.display;
+      window.logInsightFilter('Core', '', '');
+      out.otherCard = rows() + ' rows, banner ' + document.getElementById('log-sig-filter-banner').style.display;
+      window.logResetStreamFilters();
+
+      const search = document.getElementById('log-search');
+      const type = v => { search.value = v; search.dispatchEvent(new Event('input', { bubbles: true })); };
+      type('"a"."id"');
+      out.typedAtOnce = rows();
+      await wait(400);
+      out.typedLater = rows();
+      const makeUrl = URL.createObjectURL;
+      let blob = null;
+      URL.createObjectURL = b => { blob = b; return makeUrl.call(URL, b); };
+      const click = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () { out.file = this.download; };
+      try { window.logExportFiltered(); } finally { URL.createObjectURL = makeUrl; HTMLAnchorElement.prototype.click = click; }
+      const back = window.createMendixLogParser().parse(blob ? await blob.text() : '');
+      out.exported = back.format + ' ' + back.records.map(r => r.timestamp).join(', ');
+      type('tick');
+      window.logClear();
+      await wait(400);
+      out.afterClear = rows() + ' ' + document.getElementById('log-empty-state').style.display;
+
+      window.logLoadText('id,name,city,zip\n1,a,b,c\n', 'people.csv');
+      out.unknown = document.getElementById('log-virtual-list').textContent;
+      window.logClear();
+
+      const line = (i, path, status) => '10.0.0.' + (i % 3 + 1) + ' - - [24/Jul/2026:10:15:23 +0000] "GET ' + path + ' HTTP/1.1" ' + status + ' 12 "-" "UA"';
+      const access = [line(1, '/rest/gone?id=1', 404), line(2, '/rest/gone?id=2', 404), 'not a request'];
+      for (let i = 0; i < 400; i++) access.push(line(i, '/ok', 200));
+      const realFetch = window.fetch;
+      const geo = [];
+      window.fetch = function (u) {
+        if (String(u).indexOf('geojs') === -1) return realFetch.apply(this, arguments);
+        geo.push(String(u));
+        return Promise.resolve(new Response('{"country":"Testland"}'));
+      };
+      const toggle = document.getElementById('nx-geoip-toggle');
+      try {
+        window.navigate('nginx-log', null);
+        window.nginxClearData();
+        toggle.checked = true;
+        document.getElementById('nginx-log-input').value = access.join('\n');
+        await window.nginxAnalyzeLogs();
+        await until(() => document.getElementById('nx-total-reqs').textContent === '402');
+        out.rate = document.getElementById('nx-success-rate').textContent;
+        document.querySelector('#nx-404-table td[onclick]').click();
+        await until(() => document.getElementById('nx-total-reqs').textContent === '2');
+        out.path404 = document.getElementById('nx-total-reqs').textContent;
+        window.nginxClearFilters();
+        await wait(200);
+        window.nginxSetView('access', 'stream', document.getElementById('nx-access-tab-stream'));
+        document.getElementById('nx-access-search').value = 'GET';
+        window.nginxApplyStreamFilters('access', 0);
+        await wait(300);
+        const box = document.getElementById('nx-access-stream-container');
+        box.scrollTop = 150;
+        const before = box.scrollTop;
+        await wait(900);
+        out.scrollKept = before > 0 && box.scrollTop === before;
+        out.geo = geo.length;
+      } finally {
+        window.fetch = realFetch;
+        toggle.checked = false;
+        document.getElementById('nx-access-search').value = '';
+        window.nginxSetView('access', 'analyzer', document.getElementById('nx-access-tab-analyzer'));
+        window.nginxClearData();
+      }
+      return out;
+    });
+    eq('Slow-query card: a click shows as many rows as it counts, also for SQL over several lines',
+      logs47.card + ' ' + logs47.slowRows, '2× 2 rows, banner flex');
+    eq('...and the next card clears that filter', logs47.otherCard, '1 rows, banner none');
+    eq('Search: text as shown in the row is found in a Studio Pro export', logs47.typedLater, 2);
+    eq('...once the typing pauses, not at every letter', logs47.typedAtOnce, 4);
+    eq('Export Filtered of a Studio Pro log opens again with the same dates', logs47.file + ' ' + logs47.exported,
+      'filtered-logs.csv csv 05/09/2026 10:00:01, 05/09/2026 10:00:02');
+    eq('Clear right after typing leaves the empty screen', logs47.afterClear, '0 flex');
+    ok('A file that is not a log is named, with the formats that are read', /people\.csv: No line of this file is a Mendix log record/.test(logs47.unknown), logs47.unknown);
+    eq('Nginx: "Parsed Successfully" counts the lines it could not read', logs47.rate, '99.7%');
+    eq('Nginx: a click on a 404 path includes its requests with a query string', logs47.path404, '2');
+    ok('Nginx: the Log Stream stays where it was scrolled after a filter change', logs47.scrollKept);
+    eq('Nginx: each client address is looked up once', logs47.geo, 3);
+
     // XML needs the browser's DOMParser, so its output is checked here, together
     // with what the Copy buttons put on the clipboard.
     console.log('\nFormatters keep the content');

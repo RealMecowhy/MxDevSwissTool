@@ -107,7 +107,7 @@
         <line x1="7" y1="12" x2="17" y2="12" stroke-width="3.5"></line>
       </svg>
     </div>
-    <div><div class="logo-text">MxDev Swiss Tool</div><div class="logo-sub">Developer Toolkit v1.79.0</div></div>
+    <div><div class="logo-text">MxDev Swiss Tool</div><div class="logo-sub">Developer Toolkit v1.80.0</div></div>
   </div>
   <div id="sidebar-nav">
     <button type="button" class="nav-item active" data-tool="home" onclick="navigate('home',this)">
@@ -291,7 +291,7 @@
     <div id="topbar-icon" aria-hidden="true"></div>
     <div id="topbar-info">
       <div id="topbar-titlebar"><h1 id="topbar-title">Home</h1></div>
-      <div id="topbar-subtitle">MxDev Swiss Tool v1.79.0</div>
+      <div id="topbar-subtitle">MxDev Swiss Tool v1.80.0</div>
     </div>
     <div id="topbar-spacer"></div>
     <button class="topbar-btn" id="topbar-search-btn" onclick="if(window.openCommandPalette)window.openCommandPalette()" title="Search tools (Ctrl+K)" style="margin-right:12px">
@@ -367,7 +367,7 @@
         <div id="log-tab-stream" style="display:flex;flex-direction:column;flex:1;height:calc(100% - 40px)">
       <div class="log-toolbar" id="log-filter-toolbar" style="display:none">
         <div class="log-toolbar-row1">
-          <input class="input input-mono" id="log-search" placeholder="Search messages, nodes, text..." oninput="logApplyFilters()" onkeydown="logSearchKey(event)">
+          <input class="input input-mono" id="log-search" placeholder="Search messages, nodes, text..." oninput="logApplyFiltersSoon()" onkeydown="logSearchKey(event)">
           <div class="log-search-mode" role="group" aria-label="Search mode">
             <button type="button" class="log-mode-btn active" id="log-mode-filter" aria-pressed="true" onclick="logSetSearchMode('filter')" title="Hide the lines that do not match. Export Filtered, the Incident Report and the counts all narrow to the matches.">Filter</button>
             <button type="button" class="log-mode-btn" id="log-mode-highlight" aria-pressed="false" onclick="logSetSearchMode('highlight')" title="Keep every line and mark the matches, so you can read what happened around them. Step between matches with the arrows or Enter / Shift+Enter.">Highlight</button>
@@ -390,10 +390,10 @@
         </div>
         <div class="log-toolbar-row2">
           <span style="font-size:.75rem;color:var(--text-muted)">Time:</span>
-          <input class="input input-mono" id="log-time-from" type="time" step="1" aria-label="From time" oninput="logApplyFilters()" style="width:120px">
+          <input class="input input-mono" id="log-time-from" type="time" step="1" aria-label="From time" oninput="logApplyFiltersSoon()" style="width:120px">
           <span style="color:var(--text-muted)">&#8594;</span>
-          <input class="input input-mono" id="log-time-to" type="time" step="1" aria-label="To time" oninput="logApplyFilters()" style="width:120px">
-          <input class="input" id="log-node-filter" placeholder="Node filter (e.g. Core, MyModule)" oninput="logApplyFilters()" style="width:200px">
+          <input class="input input-mono" id="log-time-to" type="time" step="1" aria-label="To time" oninput="logApplyFiltersSoon()" style="width:120px">
+          <input class="input" id="log-node-filter" placeholder="Node filter (e.g. Core, MyModule)" oninput="logApplyFiltersSoon()" style="width:200px">
           <select class="select" id="log-date-filter" onchange="logApplyFilters()" style="width:140px"><option value="">All dates</option></select>
           <button id="log-clear-filters-btn" class="btn btn-ghost btn-sm" style="display:none;margin-left:auto" onclick="logResetStreamFilters()" title="Reset search, levels, time range, node, date and the signature filter">Clear all filters</button>
         </div>
@@ -722,7 +722,7 @@
               <span class="log-stat" onclick="window.wsreSelectSlowest()" style="cursor:pointer;" title="Slowest visible call — click to select it in the list">Slowest: <strong id="wsre-stat-slowest" style="color:var(--accent);">–</strong></span>
               <span class="log-stat" title="Calls with HTTP status ≥ 400 or a SOAP Fault">Errors: <strong id="wsre-stat-errors">0</strong></span>
               <span class="log-stat" title="Requests with no response found in the log — check the ⏱ badge for client-timeout suspects">No response: <strong id="wsre-stat-unanswered">0</strong></span>
-              <span class="log-stat" title="Calls where another request to the same endpoint was in flight — FIFO pairing assumed">Uncertain: <strong id="wsre-stat-uncertain">0</strong></span>
+              <span class="log-stat" title="Calls where another request to the same endpoint was in flight — paired in order, which may be wrong there">Uncertain: <strong id="wsre-stat-uncertain">0</strong></span>
             </div>
             <!-- Table Header (click Time / Status / Duration to sort) -->
             <div id="wsre-list-header" style="display:grid; grid-template-columns:96px 76px 62px 56px 76px 1fr; padding:var(--sp-2) var(--sp-3); border-bottom:1px solid var(--border); font-size:0.75rem; font-weight:600; color:var(--text-muted); background:var(--bg);">

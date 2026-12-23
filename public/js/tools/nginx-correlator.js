@@ -215,6 +215,8 @@ function nxCorrRun() {
   setTimeout(function () {
     try {
       const parsed = window.createMendixLogParser().parse(appText);
+      const unread = window.mtLogUnread(parsed.format);
+      if (unread) { window.mtToast(unread, 'warning'); return; }
       window.nxCorrAppLogRecords = parsed.records || [];
       const corr = window.logExtractCorrelations(window.nxCorrAppLogRecords);
       const events = nxCorrBuildRuntimeEvents(window.nxCorrAppLogRecords, corr.groups);
@@ -282,11 +284,11 @@ function nxCorrRender(result) {
     return;
   }
 
-  const allMs = result.requests.map(function (r) { return r.ms; })
-    .concat(result.events.map(function (e) { return e.ms; }))
-    .concat(result.events.map(function (e) { return e.msEnd; }));
-  const t0 = Math.min.apply(null, allMs);
-  const t1 = Math.max.apply(null, allMs);
+  // Not Math.min.apply: it takes one argument per request, and a day of a busy app has
+  // more of them than a call can take.
+  let t0 = Infinity, t1 = -Infinity;
+  result.requests.forEach(function (r) { t0 = Math.min(t0, r.ms); t1 = Math.max(t1, r.ms); });
+  result.events.forEach(function (e) { t0 = Math.min(t0, e.ms); t1 = Math.max(t1, e.msEnd); });
   const span = Math.max(t1 - t0, 1);
   const pct = function (ms) { return ((ms - t0) / span) * 100; };
 

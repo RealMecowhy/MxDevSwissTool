@@ -27,7 +27,8 @@ function mftDisplayName(name) {
 
 // Pure extraction over shared-parser records — no DOM, testable in Node.
 // Executions nest via a per-correlation-ID stack: Starting pushes, Finished pops.
-// Activities attach to the innermost open execution of their correlation ID; a
+// Activities attach to the innermost open execution of their correlation ID that has
+// the microflow name the activity carries; a
 // step's duration is the delta to the next engine event on the same corrId.
 function mftExtractExecutions(records) {
   const executions = [];
@@ -112,6 +113,11 @@ function mftExtractExecutions(records) {
       let caption = '';
       try {
         const j = JSON.parse(m[2]);
+        // A microflow that ended without a Finished record (an error its caller handled) is
+        // still on top of the stack when the caller goes on. The activity names its own
+        // microflow, so what lies above that one is over.
+        const owner = stack.map(e => e.name).lastIndexOf(j.name);
+        if (owner !== -1) stack.splice(owner + 1);
         if (j.current_activity) {
           type = j.current_activity.type || '?';
           caption = j.current_activity.caption || '';
@@ -540,9 +546,10 @@ function mftApplyParseResult(res) {
   const noteEl = document.getElementById('mft-note');
   if (noteEl) {
     if (mftExecutions.length === 0) {
+      const unread = window.mtLogUnread(res.format);
       noteEl.style.display = '';
-      noteEl.textContent = ' · no MicroflowEngine records';
-      noteEl.title = 'The log has no MicroflowEngine DEBUG/TRACE lines. Set the MicroflowEngine log node to DEBUG (execution times) or TRACE (activity steps + call tree) and reproduce the scenario.';
+      noteEl.textContent = unread ? ' · not a Mendix log' : ' · no MicroflowEngine records';
+      noteEl.title = unread || 'The log has no MicroflowEngine DEBUG/TRACE lines. Set the MicroflowEngine log node to DEBUG (execution times) or TRACE (activity steps + call tree) and reproduce the scenario.';
     } else if (out.stats.activityRecords === 0) {
       noteEl.style.display = '';
       noteEl.textContent = ' · DEBUG only';

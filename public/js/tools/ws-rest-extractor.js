@@ -1,9 +1,10 @@
 // REST & Web Service Extractor - Mendix integration log analyzer (wave 4)
 // Rebuilds outgoing and incoming HTTP/SOAP calls from `REST Consume`,
 // `REST Publish` and `WebServices` TRACE records produced by the shared parser
-// (mendix-log-parser.js). Requests and responses are paired FIFO per
-// (log node + method + URL); overlapping in-flight calls with the same key get
-// an `uncertain` flag because FIFO is an assumption, not a logged fact.
+// (mendix-log-parser.js). The log does not say which request a response belongs
+// to, so they are paired in order per (log node + method + URL) — see
+// wsrePairResponses — and calls that were in flight at the same time get an
+// `uncertain` flag, because the order is an assumption, not a logged fact.
 // A `CallRest`/`CallWebservice` MicroflowEngine TRACE activity logged just
 // before a consume block anchors the call to its correlation ID and microflow —
 // that is what links a REST call back to the Microflow Tracer and, via the time
@@ -80,11 +81,51 @@ function wsreNewCall(rec, ri, node, direction, kind) {
   };
 }
 
+// Pairs the requests and responses of one key (or of REST Publish, whose responses name no
+// URL), both in log order. A request can stay
+// without a response (a timeout, a dropped connection), so "the oldest one waiting" is
+// wrong from the first such request on: every later response went to the call before it.
+// Going back from the last response, each takes the newest request logged before it that
+// is still free. With a response for every request that is plain first-in, first-out.
+function wsrePairResponses(requests, responses) {
+  let next = requests.length - 1;
+  for (let i = responses.length - 1; i >= 0; i--) {
+    while (next >= 0 && requests[next]._recIdx > responses[i].ri) next--;
+    if (next < 0) break;
+    const call = requests[next--];
+    const res = responses[i];
+    call.status = res.parsed.status;
+    call.statusText = res.parsed.statusText;
+    call.responseHeaders = res.parsed.headers;
+    call.responseBody = res.parsed.body;
+    call.endTs = res.ts;
+    call._endIdx = res.ri;
+    const endMs = mtTsToMs(res.ts);
+    if (!isNaN(endMs) && !isNaN(call.startMs)) call.durationMs = endMs - call.startMs;
+  }
+
+  // Calls that were in flight together. One without a response is over when its timeout
+  // has passed, or when its microflow — which waits for the call — makes the next one.
+  let open = [];
+  requests.forEach(function (call) {
+    open = open.filter(function (c) {
+      if (c._endIdx !== undefined) return c._endIdx > call._recIdx;
+      if (c.corrId && c.corrId === call.corrId) return false;
+      const waited = call.startMs - c.startMs;
+      return c.timeoutSec === null || isNaN(waited) || waited < c.timeoutSec * 1000;
+    });
+    if (open.length) { call.uncertain = true; open.forEach(function (c) { c.uncertain = true; }); }
+    open.push(call);
+  });
+  requests.forEach(function (c) { delete c._endIdx; });
+}
+
 // Pure extraction over shared-parser records — no DOM, testable in Node.
 function wsreExtractCalls(records) {
   const calls = [];
-  const pendingOut = new Map();    // node|method|url -> FIFO of consume calls awaiting a response
-  const openPublish = [];          // REST Publish incoming awaiting Outgoing response / 404 (FIFO)
+  const consumed = new Map();      // node|method|url -> { requests, responses } of consume calls, in log order
+  const published = { requests: [], responses: [] }; // the same for REST Publish, without the 404s
+  const openPublish = [];          // REST Publish incoming still in flight, to find the one an operation belongs to
   const openWsIn = [];             // WebServices incoming awaiting Finished (FIFO)
   const anchors = { rest: [], soap: [] }; // CallRest / CallWebservice activities not yet claimed
   const clientTimeouts = new Map();       // node|host -> timeout seconds from "Creating http client"
@@ -141,28 +182,16 @@ function wsreExtractCalls(records) {
         call.microflow = a.microflow;
       }
       const qk = node + '|' + call.method + '|' + call.url;
-      let q = pendingOut.get(qk);
-      if (!q) { q = []; pendingOut.set(qk, q); }
-      if (q.length) { call.uncertain = true; q.forEach(c => { c.uncertain = true; }); }
-      q.push(call);
+      if (!consumed.has(qk)) consumed.set(qk, { requests: [], responses: [] });
+      consumed.get(qk).requests.push(call);
       calls.push(call);
       continue;
     }
 
     m = first.match(/^Response content for (\S+) request to (\S+)$/);
     if (m) {
-      const q = pendingOut.get(node + '|' + m[1] + '|' + m[2]);
-      if (q && q.length) {
-        const call = q.shift();
-        const parsed = wsreParseHttpBlock(lines, 1, true);
-        call.status = parsed.status;
-        call.statusText = parsed.statusText;
-        call.responseHeaders = parsed.headers;
-        call.responseBody = parsed.body;
-        call.endTs = rec.timestamp;
-        const endMs = mtTsToMs(rec.timestamp);
-        if (!isNaN(endMs) && !isNaN(call.startMs)) call.durationMs = endMs - call.startMs;
-      }
+      const q = consumed.get(node + '|' + m[1] + '|' + m[2]);
+      if (q) q.responses.push({ ri: ri, ts: rec.timestamp, parsed: wsreParseHttpBlock(lines, 1, true) });
       continue;
     }
 
@@ -177,8 +206,8 @@ function wsreExtractCalls(records) {
         const parsed = wsreParseHttpBlock(lines, 1, false);
         call.requestHeaders = parsed.headers;
         call.requestBody = parsed.body;
-        if (openPublish.length) { call.uncertain = true; openPublish.forEach(c => { c.uncertain = true; }); }
         openPublish.push(call);
+        published.requests.push(call);
         calls.push(call);
         continue;
       }
@@ -193,6 +222,7 @@ function wsreExtractCalls(records) {
         const idx = openPublish.findIndex(c => c.url === m[3]);
         if (idx !== -1) {
           const call = openPublish.splice(idx, 1)[0];
+          published.requests.splice(published.requests.lastIndexOf(call), 1);
           call.status = parseInt(m[1], 10);
           call.statusText = m[2].trim();
           call.responseBody = first;
@@ -203,17 +233,8 @@ function wsreExtractCalls(records) {
         continue;
       }
       if (/^Outgoing response:/.test(first)) {
-        const call = openPublish.shift();
-        if (call) {
-          const parsed = wsreParseHttpBlock(lines, 1, true);
-          call.status = parsed.status;
-          call.statusText = parsed.statusText;
-          call.responseHeaders = parsed.headers;
-          call.responseBody = parsed.body;
-          call.endTs = rec.timestamp;
-          const endMs = mtTsToMs(rec.timestamp);
-          if (!isNaN(endMs) && !isNaN(call.startMs)) call.durationMs = endMs - call.startMs;
-        }
+        openPublish.shift();
+        published.responses.push({ ri: ri, ts: rec.timestamp, parsed: wsreParseHttpBlock(lines, 1, true) });
         continue;
       }
       continue; // routing/query-parameter noise
@@ -268,6 +289,9 @@ function wsreExtractCalls(records) {
       continue;
     }
   }
+
+  consumed.forEach(function (q) { wsrePairResponses(q.requests, q.responses); });
+  wsrePairResponses(published.requests, published.responses);
 
   // Post-pass: unanswered calls — an outgoing request with a known client timeout
   // and no logged response is the classic client-timeout signature.
@@ -420,9 +444,10 @@ function wsreApplyParseResult(res) {
   const noteEl = document.getElementById('wsre-note');
   if (noteEl) {
     if (wsreCalls.length === 0) {
+      const unread = window.mtLogUnread(res.format);
       noteEl.style.display = '';
-      noteEl.textContent = ' · no REST/WS records';
-      noteEl.title = 'The log has no REST Consume / REST Publish / WebServices TRACE lines. Set those log nodes to TRACE and reproduce the scenario.';
+      noteEl.textContent = unread ? ' · not a Mendix log' : ' · no REST/WS records';
+      noteEl.title = unread || 'The log has no REST Consume / REST Publish / WebServices TRACE lines. Set those log nodes to TRACE and reproduce the scenario.';
     } else {
       noteEl.style.display = 'none';
       noteEl.textContent = '';
@@ -662,7 +687,7 @@ function wsreRenderRow(c) {
   const badge = WSRE_NODE_BADGES[c.kind + '|' + c.direction];
   const timeShort = (c.startTs || '').replace(/^[^T]*T/, '').substring(0, 12);
   const uncBadge = c.uncertain
-    ? '<span title="Another call to the same endpoint was in flight at the same time — request/response pairing is FIFO-based and may be uncertain" style="margin-left:4px;color:var(--warning);cursor:help">⇅</span>'
+    ? '<span title="Another call to the same endpoint was in flight at the same time — request and response are paired in order, which may be wrong here" style="margin-left:4px;color:var(--warning);cursor:help">⇅</span>'
     : '';
   const toBadge = c.timeoutSuspect
     ? '<span title="No response logged and a client timeout of ' + c.timeoutSec + 's was configured — possible client timeout" style="margin-left:4px;color:var(--danger);cursor:help">⏱</span>'
@@ -926,7 +951,7 @@ function wsreSelectCall(c) {
   if (c.clientIp) rows.push(['Client IP', esc(c.clientIp)]);
   rows.push(['Started', '<span style="font-family:var(--font-mono)">' + esc(c.startTs || '') + '</span>']);
   if (c.endTs) rows.push(['Responded', '<span style="font-family:var(--font-mono)">' + esc(c.endTs) + '</span>']);
-  if (c.uncertain) rows.push(['Pairing', '<span style="color:var(--warning)">⇅ uncertain</span> — another call to the same endpoint was in flight; FIFO pairing assumed']);
+  if (c.uncertain) rows.push(['Pairing', '<span style="color:var(--warning)">⇅ uncertain</span> — another call to the same endpoint was in flight; paired in order, which may be wrong here']);
   if (c.microflow) rows.push(['Microflow', '<span style="font-family:var(--font-mono)">' + esc(c.microflow) + '</span> <span style="color:var(--text-muted)">[' + esc(c.corrId || '') + ']</span> — from the CallRest/CallWebservice activity just before this call']);
 
   const endpointKey = wsreEndpoint(c);

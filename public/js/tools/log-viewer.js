@@ -250,33 +250,51 @@ function logRecordsToEntries(records, text, filename) {
     msg = msg.indexOf('\n') === -1 ? msg.trim() : msg.split('\n').map(s => s.trim()).join('\n').trim();
     const level = r.level || 'INFO';
     const node = r.logNode || 'Runtime';
-    let raw;
+    let raw, src, srcCsv = false;
     if (r.offset === undefined) {
       raw = (r.timestamp ? r.timestamp + '  ' : '') + level + ' - ' + node + ': ' + r.message;
     } else {
       raw = text.slice(r.offset, i + 1 < records.length && records[i + 1].offset !== undefined ? records[i + 1].offset : text.length).trimEnd();
+      const isCsv = /^"?[A-Za-z]+"?,/.test(raw);
+      if (isCsv || r.json) {
+        // In a CSV or JSON line quotes and line breaks are escaped and the date is written
+        // another way, so text copied from the row was not found in it. Search reads the
+        // record as it is shown; the export needs the line itself.
+        src = raw;
+        srcCsv = isCsv;
+        raw = (r.timestamp ? r.timestamp + '  ' : '') + level + ' - ' + node + ': ' + (r.cause ? r.message + '\n' + r.cause : r.message);
+      }
       // Blank lines inside a record are dropped by the parser; drop them from raw too.
       if (raw.indexOf('\n') !== -1) raw = raw.replace(/\n[ \t]*(?=\n)/g, '');
-      // A Studio Pro CSV row carries its date month first; the row shows it day first,
-      // so the line that search and export read says the same (09/27 -> 27/09).
-      raw = raw.replace(/^([A-Za-z]+,)(\d{2})\/(\d{2})\/(\d{4}) /, '$1$3/$2/$4 ');
     }
     entries[i] = {
       line: r.line === undefined ? i + 1 : r.line,
       ts: r.timestamp || '', level: level, node: node, msg: msg, raw: raw, file: filename,
       stackLines: (msg.match(/\n/g) || []).length
     };
+    if (src !== undefined) { entries[i].src = src; entries[i].srcCsv = srcCsv; }
   }
   return entries;
 }
 window.logRecordsToEntries = logRecordsToEntries;
 
-// Why a file gave no entries. An error log of Nginx sits next to the Mendix log on a server
-// on premises, so it says which tool reads it.
+// Entries -> a log file the tools can open again, for the export and the hand-offs.
+// Studio Pro rows go out as they came in, under the header that says what they are. Next
+// to lines of another log a CSV row would not be read, so there it becomes a log line.
+function logEntriesToText(entries) {
+  if (entries.length && entries.every(e => e.srcCsv)) {
+    return 'Type,TimeStamp,LogNode,Message,Cause\n' + entries.map(e => e.src).join('\n');
+  }
+  return entries.map(e => {
+    if (!e.srcCsv) return e.src || e.raw;
+    return e.raw.replace(/^(\d{2})\/(\d{2})\/(\d{4}) /, '$3-$2-$1 ');
+  }).join('\n');
+}
+window.logEntriesToText = logEntriesToText;
+
+// Why a file gave no entries.
 function logUnreadReason(res, filename) {
-  return res.format === 'nginx-error'
-    ? filename + ' is an error log of Nginx, not a Mendix log. The Nginx Log Analyzer reads it, on its Error tab.'
-    : 'Could not parse any log entries from ' + filename + '. Ensure the file is a plain text Mendix log.';
+  return filename + ': ' + (window.mtLogUnread(res.format) || 'no log entry could be read from this file.');
 }
 
 // Returns the shared parser's result, which the Data Hub hands to the other log tools.
@@ -314,24 +332,34 @@ function logParseContent(text, filename, parsed) {
   logAllEntries = [...logAllEntries, ...entries];
 
   // When logs come from multiple files, merge them chronologically so an
-  // incident spanning several files reads as one timeline. Entries without a
-  // parseable full timestamp keep their relative order (stable sort).
+  // incident spanning several files reads as one timeline.
   const distinctFiles = new Set(logAllEntries.map(e => e.file));
   logMultiFileActive = distinctFiles.size > 1;
   if (logMultiFileActive) {
-    logAllEntries.forEach(e => {
-      if (e._t === undefined) {
-        const t = Date.parse(e.ts);
-        e._t = isNaN(t) ? null : t;
-      }
-    });
-    logAllEntries.sort((a, b) => (a._t !== null && b._t !== null) ? a._t - b._t : 0);
+    logSortByTime(logAllEntries);
   }
 
   logBuildDateFilter();
   logShowLoaded();
   return res;
 }
+
+// Sorts merged entries by time, in place. Date.parse is not used: it reads 05/09/2026 as
+// 9 May and gives nothing for 27/09/2026. An entry without a full date stays behind the
+// one before it in its own file; a file with no date at all goes to the end.
+function logSortByTime(entries) {
+  const last = new Map();
+  entries.forEach(e => {
+    if (e._t === undefined) {
+      const zone = /([+-])(\d{2}):(\d{2})$/.exec(e.ts);
+      const t = mtTsToMs(e.ts) - (zone ? (zone[1] === '-' ? -1 : 1) * (Number(zone[2]) * 60 + Number(zone[3])) * 60000 : 0);
+      e._t = !isNaN(t) ? t : last.has(e.file) ? last.get(e.file) : Infinity;
+    }
+    last.set(e.file, e._t);
+  });
+  return entries.sort((a, b) => a._t === b._t ? 0 : a._t - b._t);
+}
+window.logSortByTime = logSortByTime;
 
 // Everything the view needs once logAllEntries holds a log — after a parse, and
 // after an Undo puts a previous log back. A newer log also makes any pending Undo
@@ -445,6 +473,7 @@ function logSetSearchMode(mode) {
 function logSearchKey(ev) {
   if (ev.key !== 'Enter' || logSearchMode !== 'highlight') return;
   ev.preventDefault();
+  if (logFilterTimer) logApplyFilters();
   logGotoHit(ev.shiftKey ? -1 : 1);
 }
 
@@ -456,7 +485,17 @@ function logTimeBound(v) {
   return /^\d{2}:\d{2}$/.test(v) ? v + ':00' : v;
 }
 
+// Typing in a filter field: the stream is rebuilt once the typing pauses, not per letter.
+let logFilterTimer = null;
+function logApplyFiltersSoon() {
+  clearTimeout(logFilterTimer);
+  logFilterTimer = setTimeout(logApplyFilters, 200);
+}
+window.logApplyFiltersSoon = logApplyFiltersSoon;
+
 function logApplyFilters() {
+  clearTimeout(logFilterTimer);
+  logFilterTimer = null;
   const search = document.getElementById('log-search').value.toLowerCase();
   const from = logTimeBound(document.getElementById('log-time-from').value);
   const to = logTimeBound(document.getElementById('log-time-to').value);
@@ -465,8 +504,8 @@ function logApplyFilters() {
   const narrowBySearch = search && logSearchMode === 'filter';
   logFilteredEntries = logAllEntries.filter(e => {
     if (logActiveSignatureKey) {
-      const entrySig = logGetSignature(e);
-      if (entrySig.key !== logActiveSignatureKey) return false;
+      const key = logActiveSignatureKey.indexOf(LOG_SLOW_KEY) === 0 ? logSlowQueryKey(e.msg) : logGetSignature(e).key;
+      if (key !== logActiveSignatureKey) return false;
     }
     if (logActiveMechanisms && !logActiveMechanisms.has(logMechanismOf(e))) return false;
     if (!logActiveLevels.has(e.level)) return false;
@@ -557,6 +596,20 @@ function logRevealRow(idx) {
   return list && list.children[idx];
 }
 
+// Puts a row in the middle of the stream. A very long row near it gets its real height
+// only when it is drawn (.log-row-long) and pushes this one away, so the next frames
+// check and put it back.
+let logCenteredRow = null;
+function logCenterRow(row) {
+  logCenteredRow = row;
+  let checks = 4;
+  (function centre() {
+    if (row !== logCenteredRow || !row.isConnected) return;
+    row.scrollIntoView({ block: 'center', behavior: 'auto' });
+    if (checks-- > 0) requestAnimationFrame(centre);
+  })();
+}
+
 // Steps to the next/previous match and centres it. Scrolls instantly rather than
 // smoothly: holding the arrow walks through hits, and queued smooth scrolls
 // interrupt one another so you lose track of where you landed.
@@ -568,7 +621,7 @@ function logGotoHit(delta) {
     const prev = document.querySelector('#log-virtual-list .log-row-hit-current');
     if (prev) prev.classList.remove('log-row-hit-current');
     row.classList.add('log-row-hit-current');
-    row.scrollIntoView({ block: 'center', behavior: 'auto' });
+    logCenterRow(row);
   }
   logUpdateHitNav();
 }
@@ -675,9 +728,9 @@ function logLoadMore() {
     const idx = start + i;
     const dimmed = needle && !e.raw.toLowerCase().includes(needle) ? ' log-row-dimmed' : '';
     const current = idx === curHit ? ' log-row-hit-current' : '';
-    const cls = 'row-' + e.level.toLowerCase();
     const msgParts = e.msg.split('\n');
     const mainLine = msgParts[0];
+    const cls = 'row-' + e.level.toLowerCase() + (mainLine.length > 5000 ? ' log-row-long' : '');
     const stackLines = msgParts.slice(1);
 
     const bmKey = logBookmarkKey(e);
@@ -846,7 +899,7 @@ function logClearState() {
 }
 function logExportFiltered() {
   if (!logFilteredEntries.length) return;
-  downloadText(logFilteredEntries.map(e=>e.raw).join('\n'), 'filtered-logs.txt');
+  downloadText(logEntriesToText(logFilteredEntries), logFilteredEntries.every(e => e.srcCsv) ? 'filtered-logs.csv' : 'filtered-logs.txt');
 }
 
 // Incident Report source: the stream's current filtered entries (levels, search,
@@ -1296,7 +1349,7 @@ function logChartWire() {
       if (idx < 0) idx = logFilteredEntries.length - 1;
       const row = logRevealRow(idx);
       if (row) {
-        row.scrollIntoView({ block: 'center', behavior: 'auto' });
+        logCenterRow(row);
         row.classList.add('log-row-flash');
         setTimeout(function () { row.classList.remove('log-row-flash'); }, 1500);
       }
@@ -1455,7 +1508,7 @@ function logJumpToBookmark(key) {
   logSetTab('stream', streamTab);
   const row = logRevealRow(idx);
   if (row) {
-    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    logCenterRow(row);
     row.classList.add('log-row-flash');
     setTimeout(function () { row.classList.remove('log-row-flash'); }, 1500);
   }
@@ -1757,14 +1810,14 @@ function logFmtDurMs(ms) {
   return ms >= 1000 ? +(ms / 1000).toFixed(1) + ' s' : ms + ' ms';
 }
 
-// Longest prefix two statements share. Members of one signature group differ
-// only in their bound values, so this cuts off exactly where the first value
-// varies — long enough to identify the statement, short enough to match them all.
-function logCommonPrefix(a, b) {
-  const n = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < n && a[i] === b[i]) i++;
-  return a.slice(0, i);
+// The stream's filter for one row of the slow-query card. It compares statements, as the
+// card did when it counted them: a search for the SQL text missed every statement that is
+// logged over several lines. Travels in the signature filter's variable, so everything
+// that clears that filter clears this one.
+const LOG_SLOW_KEY = 'slow-query:';
+function logSlowQueryKey(msg) {
+  const m = String(msg).match(LOG_SLOW_QUERY);
+  return m ? LOG_SLOW_KEY + logSlowQuerySig(m[3]) : null;
 }
 
 // Error mechanisms (Insights card 7). A mechanism is the id of the Error
@@ -1966,26 +2019,18 @@ function logExtractInsights(records, opts) {
       consumed[i] = true; bump(cat, r);
       const ms = (m[1] ? parseInt(m[1], 10) * 1000 : 0) + parseInt(m[2], 10);
       if (ms > worstMs) worstMs = ms;
-      const sql = String(m[3]).replace(/\s+/g, ' ').trim();
-      const key = logSlowQuerySig(sql);
-      if (!byStmt.has(key)) byStmt.set(key, { a: agg(), worst: 0, search: sql.slice(0, 80) });
+      const key = logSlowQuerySig(m[3]);
+      if (!byStmt.has(key)) byStmt.set(key, { a: agg(), worst: 0 });
       const e = byStmt.get(key);
       bump(e.a, r);
       if (ms > e.worst) e.worst = ms;
-      // The stream filter matches raw log text, where the bound values are still
-      // in place — so the search has to be what every execution in this group
-      // shares, not the first one's text. A card that counts 2 must not filter
-      // down to the 1 that happened to be logged first.
-      e.search = logCommonPrefix(e.search, sql);
     }
     if (cat.count > 0) {
       const items = Array.from(byStmt.entries()).map(function (e) {
         return {
           label: e[0] + '  ·  worst ' + logFmtDurMs(e[1].worst),
           count: e[1].a.count, sample: e[1].a.sample, distinct: e[1].a.sigs.size,
-          // Search on the raw statement, not the normalized label: the stream
-          // filter matches the log text, where the bound values are still there.
-          filter: { node: 'ConnectionBus_Queries', levels: 'WARN', search: e[1].search }
+          filter: { node: 'ConnectionBus_Queries', levels: 'WARN', search: '', mech: LOG_SLOW_KEY + e[0] }
         };
       }).sort(function (x, y) { return y.count - x.count; });
       const c = finishCat('slow-queries', 'Slow queries (runtime warnings)', 'warning', cat,
@@ -2408,7 +2453,7 @@ function logInsightsOpenTool(toolId) {
   if (window.navigateWithReturn) window.navigateWithReturn(toolId);
   if (toolId === 'log-query-extractor' && window.lqeLoadText &&
       window.lqeHasData && !window.lqeHasData() && logAllEntries.length) {
-    window.lqeLoadText(logAllEntries.map(function (e) { return e.raw; }).join('\n'));
+    window.lqeLoadText(logEntriesToText(logAllEntries));
   }
 }
 
@@ -2458,18 +2503,23 @@ function logInsightsToggle(i) {
 }
 
 // Card/item click → jump to the Log Stream tab with matching filters applied.
-// `mech` (comma-separated decoder rule ids) comes only from the mechanism card;
-// every other card clears a mechanism filter left over from an earlier click.
+// `mech` comes from the mechanism card (comma-separated decoder rule ids) and from a row of
+// the slow-query card (one statement); every other card clears what an earlier click left.
 function logInsightFilter(node, levels, search, mech) {
-  if (mech) {
+  if (mech && mech.indexOf(LOG_SLOW_KEY) === 0) {
+    logActiveMechanisms = null;
+    logActiveSignatureKey = mech;
+    logShowFilterBanner('Filtering by slow query:', mech.slice(LOG_SLOW_KEY.length));
+  } else if (mech) {
     const ids = mech.split(',');
     logActiveSignatureKey = null;
     logActiveMechanisms = new Set(ids);
     logShowFilterBanner('Filtering by mechanism:', ids.length === 1
       ? (ids[0] === LOG_MECH_UNRECOGNIZED ? 'unrecognized by the Error Decoder' : (logMechTitles.get(ids[0]) || ids[0]))
       : 'all ' + ids.length + ' on the Error mechanisms card');
-  } else if (logActiveMechanisms) {
+  } else if (logActiveMechanisms || (logActiveSignatureKey || '').indexOf(LOG_SLOW_KEY) === 0) {
     logActiveMechanisms = null;
+    if ((logActiveSignatureKey || '').indexOf(LOG_SLOW_KEY) === 0) logActiveSignatureKey = null;
     if (!logActiveSignatureKey) document.getElementById('log-sig-filter-banner').style.display = 'none';
   }
 
@@ -2907,7 +2957,7 @@ function logSendToAnonymizer() {
   showLoader('Preparing logs for anonymization...');
   // Defer the heavy join to let the browser paint the loader first
   setTimeout(() => {
-    const rawText = logFilteredEntries.map(e => e.raw).join('\n');
+    const rawText = logEntriesToText(logFilteredEntries);
     window.pendingAnonymizerText = rawText;
     window.navigateWithReturn('log-anonymizer');
     // Don't hideLoader — anonymizeProcess will take over and manage the loader

@@ -1467,6 +1467,13 @@ kbd {
   line-height: 1.55;
   display: flex;
 }
+/* A very long message is laid out only near the screen: one of 400 KB took most of the
+   time of a whole batch. Not for every row, because until then its height is a guess and
+   a jump to a row below lands beside it. */
+.log-row-long {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 24px;
+}
 .log-row:hover {
   background: var(--bg-hover);
 }

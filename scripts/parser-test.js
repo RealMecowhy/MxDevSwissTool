@@ -101,7 +101,7 @@ function assertEquivalent(name, text) {
 console.log('\nFormat detection');
 eq('CSV header → csv', parser.parse('Type,TimeStamp,LogNode,Message\nTrace,t,N,m').format, 'csv');
 eq('cloud line → live', parser.parse('2026-07-14T00:00:01.4 [runtime-container/x]  INFO - Core: hi').format, 'live');
-eq('empty → csv (default)', parser.parse('').format, 'csv');
+eq('empty → unknown', parser.parse('').format, 'unknown');
 
 // ── CSV: single-pass state machine ──────────────────────────────────────────
 console.log('\nCSV parsing');
@@ -1124,15 +1124,11 @@ eq('slow-queries: severity warning', catBy2['slow-queries'].severity, 'warning')
 eq('slow-queries: two distinct statements', catBy2['slow-queries'].items.length, 2);
 eq('slow-queries: the repeated statement ranks first', catBy2['slow-queries'].items[0].count, 2);
 ok('slow-queries: worst duration reported in seconds', /worst 4\.2 s/.test(catBy2['slow-queries'].subtitle), catBy2['slow-queries'].subtitle);
-ok('slow-queries: breakdown searches the raw statement, not the normalized label',
-  catBy2['slow-queries'].items[0].filter.search.indexOf('SELECT "sales$order"') === 0,
-  catBy2['slow-queries'].items[0].filter.search);
-// The search has to match every execution the card counted, not just the first
-// one logged — otherwise a card reading "2×" filters the stream down to one row.
-ok('slow-queries: the search stops where the bound value varies',
-  catBy2['slow-queries'].items[0].filter.search.indexOf('42') === -1 &&
-  /WHERE "id" = $/.test(catBy2['slow-queries'].items[0].filter.search),
-  catBy2['slow-queries'].items[0].filter.search);
+// The filter has to match every execution the card counted, not just the first one
+// logged, so it carries the statement with its bound values left out. That the click
+// shows as many rows as the card says is checked in the browser test.
+eq('slow-queries: the filter names the statement, not one execution',
+  catBy2['slow-queries'].items[0].filter.mech, 'slow-query:SELECT "sales$order"."id" FROM "sales$order" WHERE "id" = ?');
 eq('slow-queries: offers the Query Extractor cross-link', catBy2['slow-queries'].crossLink, 'log-query-extractor');
 
 // The unrelated warning from the same node must survive as a generic hotspot —
@@ -7333,8 +7329,8 @@ console.log('\nOne parser (shared parser vs the pre-v1.69 Log Viewer parser)');
   const spCorr = global.logExtractCorrelations(spRes.records).groups.filter(g => g.id === 'a1b2c3d4')[0];
   eq('csv: Correlation Flow measures a request from a Studio Pro export', spCorr && spCorr.spanMs, 3000);
   const spEntries = global.logRecordsToEntries(spRes.records, spCsv, 'sp.csv');
-  ok('csv: the raw line the viewer searches carries the same day-first date',
-    spEntries[0].raw.indexOf('Trace,27/09/2026 20:44:00,') === 0, spEntries[0].raw);
+  eq('csv: the line the viewer searches reads like the row it shows',
+    spEntries[0].raw, "27/09/2026 20:44:00  TRACE - MicroflowEngine: [a1b2c3d4] Starting execution of microflow 'Mod.Checkout'");
 
   const plSample = path.join(__dirname, '..', '_local_assets', 'FilesForTest', 'Studio Pro Console export pl-PL 2026-09-27.csv');
   if (fs.existsSync(plSample)) {
@@ -7497,6 +7493,97 @@ async function runPrometheusParserTests() {
   eq('otlp: nor one named toString', otp.toString[0].value, 2);
   eq('otlp: the result has no prototype', Object.getPrototypeOf(ot.tmParseOtelMetrics({ resourceMetrics: [] })), null);
 }
+
+// ── Logs: what is read, what is refused, what goes with what (wave 47) ──────
+console.log('\nLogs: JSON format, unknown files, export, merge');
+{
+  const k8s = (node, level, message, ms) => JSON.stringify({ node: node, level: level, message: message, timestamp: ms });
+  const T = 1679409374607; // the sample of the Mendix documentation
+  const text = [k8s('M2EE', 'INFO', 'Added admin request handler', T), k8s('Core', 'ERROR', 'Failed "x"\n\tat a.b.C.d(C.java:1)', T + 5)].join('\n');
+  const res = parser.parse(text);
+  eq('json log: read as a live log', res.format + ' ' + res.records.length, 'live 2');
+  eq('json log: level, node and time come from the keys', [res.records[1].level, res.records[1].logNode, res.records[0].timestamp].join(' '), 'ERROR Core 2023-03-21T14:36:14.607Z');
+  eq('json log: a stack trace stays in its record', res.records[1].message.split('\n').length, 2);
+  eq('json log: with the time kubectl puts in front', parser.parse('2023-03-21T14:36:15.1Z ' + k8s('Core', 'WARNING', 'a', T)).records[0].level, 'WARN');
+  const inGrafana = parser.parse('1679409374607\t2023-03-21T14:36:14.607Z\t' + k8s('Core', 'ERROR', 'boom', T)).records[0];
+  eq('json log: inside a Grafana export', inGrafana.level + ' ' + inGrafana.logNode + ' ' + inGrafana.message, 'ERROR Core boom');
+  const payload = parser.parse('2026-08-10T13:29:40.1 [runtime-container/a1]  INFO - REST: body\n{"level":"gold","message":"hi"}').records;
+  eq('json log: a JSON body under a record is not a record', payload.length + ' ' + payload[0].message.split('\n').length, '1 2');
+  const jsonEntries = global.logRecordsToEntries(res.records, text, 'k.log');
+  ok('json log: search reads the message as shown', jsonEntries[1].raw.indexOf('Failed "x"\n\tat a.b') !== -1, jsonEntries[1].raw);
+  eq('json log: the export gives the lines back', global.logEntriesToText(jsonEntries), text);
+
+  [['a CSV of something else', 'id,name,city,zip\n1,a,b,c'], ['a JSON document', '{\n "level": 2,\n "a": [1, 2, 3, 4]\n}'],
+    ['prose', 'Hello, this, is, a note\nand, more, of, it']].forEach(c => {
+    const r = parser.parse(c[1]);
+    eq('unknown file: ' + c[0] + ' gives no records', r.format + ' ' + r.records.length, 'unknown 0');
+  });
+  ok('unknown file: the message names the formats', /Studio Pro console export/.test(global.mtLogUnread('unknown')) && global.mtLogUnread('live') === '');
+  const lateStart = parser.parse('\tat com.a.B.c(B.java:1)\n'.repeat(80) + '2026-08-10T13:29:40.1 [runtime-container/a1]  INFO - Core: up');
+  eq('a log that starts with 80 stack frames is still a log', lateStart.format + ' ' + lateStart.records.length + ' ' + lateStart.skipped, 'live 1 80');
+  eq('Studio Pro rows pasted without the header', parser.parse('Trace,07/11/2026 21:21:29,Core,"a, b",').records.length, 1);
+
+  const csv = 'Type,TimeStamp,LogNode,Message,Cause\nWarning,09/05/2026 10:00:00,Core,"SELECT ""a""\n\n  FROM ""b"" x",\nInfo,09/05/2026 10:00:01,Core,two,';
+  const csvEntries = global.logRecordsToEntries(parser.parse(csv).records, csv, 'sp.csv');
+  const csvBack = global.logEntriesToText(csvEntries);
+  eq('Studio Pro export: written back unchanged', csvBack, csv);
+  eq('Studio Pro export: 5 September stays 5 September', parser.parse(csvBack).records[0].timestamp, '05/09/2026 10:00:00');
+  ok('Studio Pro export: text copied from a row is found by the search', csvEntries[0].raw.indexOf('SELECT "a"') !== -1, csvEntries[0].raw);
+  const live = '2026-09-05T09:59:59.5 [runtime-container/a1]  INFO - Core: live';
+  const merged = global.logSortByTime(csvEntries.concat(global.logRecordsToEntries(parser.parse(live).records, live, 'cloud.log')));
+  eq('merge: a Studio Pro export and a cloud log in one order', merged.map(e => e.file).join(' '), 'cloud.log sp.csv sp.csv');
+  const mixed = parser.parse(global.logEntriesToText(merged));
+  eq('merge: the export of both reads back in full', mixed.format + ' ' + mixed.records.map(r => r.level + ' ' + r.timestamp.slice(0, 10)).join(', '), 'live INFO 2026-09-05, WARN 2026-09-05, INFO 2026-09-05');
+  const at = (file, ts) => ({ file: file, ts: ts });
+  eq('merge: an offset counts, and an entry without a date stays behind its neighbour',
+    global.logSortByTime([at('a', '2026-01-01T10:00:00+02:00'), at('a', 'x'), at('b', '2026-01-01T09:00:00Z'), at('b', '2026-01-01T07:30:00Z'), at('c', '10:00:00')])
+      .map(e => e.file + ' ' + e.ts.slice(11, 16)).join('|'), 'b 07:30|a 10:00|a |b 09:00|c ');
+}
+
+console.log('\nREST calls and microflows without an end');
+{
+  const D = '2026-08-10T10:0';
+  const L = (t, node, msg) => D + t + ' [runtime-container/a1]  TRACE - ' + node + ': ' + msg;
+  const req = t => L(t, 'REST Consume', 'Request content for GET request to https://api.x/a HTTP/1.1');
+  const resp = (t, s) => L(t, 'REST Consume', 'Response content for GET request to https://api.x/a') + '\nHTTP/1.1 ' + s + ' X';
+  const run = lines => global.wsreExtractCalls(parser.parse(lines.join('\n')).records).calls;
+  const show = calls => calls.map(c => (c.status || '-') + ':' + (c.durationMs === null ? '-' : Math.round(c.durationMs)) + (c.uncertain ? '?' : '')).join(' ');
+  const tail = [req('1:00.0'), resp('1:00.2', 200), req('1:10.0'), resp('1:10.2', 500), req('1:20.0'), resp('1:20.2', 200)];
+  eq('rest: one call without a response does not shift the next ones', show(run([req('0:00.0')].concat(tail))), '-:-? 200:200? 500:200? 200:200?');
+  eq('rest: with a known timeout the next ones are certain',
+    show(run([L('0:00.0', 'REST Consume', 'Creating http client for api.x with timeout = 30s'), req('0:00.0')].concat(tail))), '-:- 200:200 500:200 200:200');
+  const act = (t, id) => L(t, 'MicroflowEngine', '[' + id + '] Executing activity: {"current_activity":{"type":"CallRest"},"name":"M.F","type":"Microflow"}');
+  eq('rest: so they are when the microflow made its next call',
+    show(run([act('0:59.0', 'c1'), req('0:59.0'), act('1:00.0', 'c1')].concat(tail.slice(0, 2)))), '-:- 200:200');
+  eq('rest: a response to a request from before the log is not given to the next call',
+    show(run([L('0:59.0', 'Core', 'log starts'), resp('0:59.5', 500), req('1:00.0'), resp('1:00.2', 200)])), '200:200');
+  eq('rest: parallel calls are still first in, first out', show(run([req('1:00.0'), req('1:00.1'), resp('1:00.2', 200), resp('1:00.4', 500)])), '200:200? 500:300?');
+
+  const inc = (t, p) => L(t, 'REST Publish', 'Incoming request from 10.0.0.1: GET /rest/' + p);
+  const op = t => L(t, 'REST Publish', 'Executing operation GET M.op');
+  const out = (t, s) => L(t, 'REST Publish', 'Outgoing response:') + '\nHTTP/1.1 ' + s + ' X';
+  const gone = L('0:30.1', 'REST Publish', 'Responding with 404 Not Found, because no operation matches /rest/gone');
+  const pub = run([inc('0:00.0', 'a'), op('0:00.0'), inc('0:30.0', 'gone'), gone, inc('1:00.0', 'b'), op('1:00.0'), out('1:00.2', 200), inc('1:10.0', 'c'), op('1:10.0'), out('1:10.2', 500)]);
+  eq('rest publish: one request without a response does not shift the next ones', show(pub), '-:-? 404:100 200:200? 500:200?');
+  eq('rest publish: each request keeps its operation', pub.map(c => c.operation || '-').join(' '), 'M.op - M.op M.op');
+
+  const flow = (t, what, name) => L(t, 'MicroflowEngine', '[c1] ' + what + " execution of microflow '" + name + "'");
+  const step = (t, type, name) => L(t, 'MicroflowEngine', '[c1] Executing activity: {"current_activity":{"type":"' + type + '"},"name":"' + name + '","type":"Microflow"}');
+  const ex = global.mftExtractExecutions(parser.parse([
+    flow('0:00.0', 'Starting', 'M.Parent'), step('0:00.0', 'Start', 'M.Parent'), step('0:00.1', 'SubMicroflow', 'M.Parent'),
+    flow('0:00.1', 'Starting', 'M.Child'), step('0:00.1', 'Start', 'M.Child'),
+    step('0:00.2', 'RetrieveByXPath', 'M.Parent'), step('0:00.3', 'SubMicroflow', 'M.Parent'),
+    flow('0:00.3', 'Starting', 'M.Second'), flow('0:00.4', 'Finished', 'M.Second'), flow('0:00.5', 'Finished', 'M.Parent')
+  ].join('\n')).records).executions;
+  eq('microflows: a child without a Finished record does not take its parent\'s steps', ex.map(e => e.name + ':' + e.steps.length).join(' '), 'M.Parent:4 M.Child:1 M.Second:0');
+  eq('microflows: ...nor the next microflow the parent calls', ex[2].parentId, ex[0].id);
+}
+
+console.log('\nNginx: operating systems');
+eq('nginx: Android, iPhone and Googlebot are what they say', [
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36', 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+  'Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X) (compatible; Googlebot/2.1)', 'Mozilla/5.0 (X11; Linux x86_64)', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'
+].map(global.nginxGetOS).join(', '), 'Android, iOS, Bot/Crawler, Linux, Mac OS');
 
 // ── Summary ─────────────────────────────────────────────────────────────────
 runXlsxAsyncTests().then(runApiEconAsyncTests).then(runNginxAsyncTests).then(runAnonTests).then(runPerfAbortedBodyTests).then(runPrometheusParserTests).then(runServiceWorkerTests).then(function () {

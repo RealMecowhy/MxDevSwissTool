@@ -8,6 +8,8 @@
 //   - Studio Pro CSV export:  Type,TimeStamp,LogNode,Message  (RFC4180, multiline quoted fields)
 //   - Mendix Cloud live log:  TIMESTAMP [runtime-container/pod] LEVEL - Node: message
 //                             (+ continuation lines: stack traces, multiline JSON query plans)
+//   - Mendix on Kubernetes:   {"node":"M2EE","level":"INFO","message":"...","timestamp":1679409374607}
+//                             (runtimeLogFormatType: json; one object per line)
 //
 // Design constraints — this stays a self-contained factory with ZERO external references,
 // because the same source runs in three places:
@@ -65,6 +67,9 @@
     // None of the three can be talked into emitting the native Mendix shape, so the
     // envelope is stripped here and the body is parsed on its own.
     var GRAFANA_TXT = /^(\d{13,})\t(\d{4}-\d{2}-\d{2}T[^\t]*)\t([\s\S]*)$/;
+    // A Studio Pro CSV row without the header (rows pasted out of an export): a level, then
+    // a date. Any other text with commas in it is not a log.
+    var CSV_ROW = /^"?(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)"?,"?\d{2,4}[-\/]\d{2}[-\/]\d{2,4}[T ]/i;
     // The error log of Nginx ("2026/11/23 09:00:00 [error] 12#12: *3 ..."), which a server
     // on premises keeps next to the Mendix log. Read as CSV, its ", client: " and ", server: "
     // fields became the timestamp and the log node; the Nginx Log Analyzer reads it.
@@ -114,13 +119,28 @@
       return null;
     }
 
+    // One line of the JSON log format -> its record; any other line -> null. All four keys
+    // have to be there: a query plan or a request body logged as JSON is not a record.
+    function jsonRecord(line) {
+      if (line.indexOf('"node"') === -1 || line.indexOf('"level"') === -1 || line.indexOf('"timestamp"') === -1) return null;
+      var o;
+      try { o = JSON.parse(line); } catch (e) { return null; }
+      if (typeof o.node !== 'string' || typeof o.level !== 'string' || typeof o.message !== 'string') return null;
+      var ts = o.timestamp;
+      // Epoch milliseconds; a date past the year 275760 is no date.
+      if (typeof ts === 'number') ts = Math.abs(ts) <= 8.64e15 ? new Date(ts).toISOString() : '';
+      if (typeof ts !== 'string') return null;
+      return { level: normLevel(o.level), timestamp: ts, logNode: o.node, message: o.message, cause: '', json: true };
+    }
+
     // A line that starts a record in a live log -> the record; anything else -> null.
-    // Every shape past the cloud one starts with a digit or '[', so the common case —
+    // Every shape past the cloud one starts with a digit, '[' or '{', so the common case —
     // a stack frame or a line of SQL — is turned away without running the patterns.
     function liveRecord(line) {
       var m = line.match(LOG_PAT_CLOUD);
       if (!m) {
         var c = line.charCodeAt(0);
+        if (c === 123) return jsonRecord(line);
         if (!((c >= 48 && c <= 57) || c === 91)) return null;
         for (var i = 1; i < LOG_PATTERNS.length && !m; i++) m = line.match(LOG_PATTERNS[i]);
       }
@@ -134,6 +154,9 @@
       var rest = m[2];
       var s = rest.match(PLATFORM_SOURCE);
       if (s) { node = s[1]; rest = s[2]; }
+      // `kubectl logs --timestamps` puts its own time in front of the JSON.
+      var j = rest.charCodeAt(0) === 123 ? jsonRecord(rest) : null;
+      if (j) return j;
       var l = rest.match(PLATFORM_LEVEL);
       if (l) { level = normLevel(l[1]); rest = l[2].trim(); }
       else if (PLATFORM_ERROR_WORDS.test(rest)) level = 'ERROR';
@@ -153,6 +176,8 @@
     // One export row (envelope already stripped) → one record. `fallbackLevel` is the
     // export's own severity column, used only when the body carries no level of its own.
     function grafanaRecord(body, ts, fallbackLevel) {
+      var j = body.charCodeAt(0) === 123 ? jsonRecord(body) : null;
+      if (j) return j;
       // Some collectors ship the raw line untouched, prefix and all.
       var m = body.match(LOG_PAT_CLOUD);
       if (m) {
@@ -194,7 +219,8 @@
              /(^|,)"?(Date|Time|timestamp)"?(,|$)/i.test(line);
     }
 
-    // Peek at the first non-empty lines to tell the formats apart.
+    // Reads lines until one tells the format. A log can start in the middle of a long stack
+    // trace, so there is no limit on how far that is; 'unknown' when no line does.
     function detectFormat(text) {
       var head = text.substring(0, 4096).replace(/^\uFEFF/, '').replace(/^\s+/, '');
       if (head.charAt(0) === '[' && /"line"\s*:/.test(head) && /"(date|timestamp)"\s*:/.test(head)) {
@@ -202,7 +228,7 @@
       }
       var start = 0;
       var seen = 0;
-      while (start < text.length && seen < 50) {
+      while (start < text.length) {
         var nl = text.indexOf('\n', start);
         var end = nl === -1 ? text.length : nl;
         var line = text.substring(start, end).replace(/\r$/, '');
@@ -213,10 +239,11 @@
             line.indexOf('"Type","TimeStamp","LogNode","Message"') === 0) return 'csv';
         if (seen === 1 && NGINX_ERROR.test(line)) return 'nginx-error';
         if (seen === 1 && isGrafanaCsvHeader(line)) return 'grafana-csv';
+        if (CSV_ROW.test(line)) return 'csv';
         if (GRAFANA_TXT.test(line)) return 'grafana-txt';
         if (liveRecord(line)) return 'live';
       }
-      return 'csv';
+      return 'unknown';
     }
 
     // Single-pass RFC4180 state machine. Calls onRow(fields, hasContent, line, offset) for
@@ -489,11 +516,12 @@
     }
 
     // text → { format, records, skipped }. onProgress(percent, phase) is optional.
-    // format 'nginx-error' is an error log of Nginx: it gives no record.
+    // Two formats give no record: 'nginx-error', an error log of Nginx, and 'unknown', a
+    // text in which no line is a log record.
     function parse(text, onProgress) {
       var format = detectFormat(text);
       var res;
-      if (format === 'nginx-error') res = notMendix(text);
+      if (format === 'nginx-error' || format === 'unknown') res = notMendix(text);
       else if (format === 'grafana-txt') res = parseGrafanaTxt(text, onProgress);
       else if (format === 'grafana-json') res = parseGrafanaJson(text);
       else if (format === 'grafana-csv') res = parseGrafanaCsv(text, onProgress);
@@ -507,6 +535,13 @@
       parseGrafanaTxt: parseGrafanaTxt, parseGrafanaJson: parseGrafanaJson,
       parseGrafanaCsv: parseGrafanaCsv, foreignRecord: foreignRecord
     };
+  }
+
+  // Why a parse gave no record, for the log tools' own messages; '' when the format is a log.
+  function mtLogUnread(format) {
+    if (format === 'nginx-error') return 'This file is an error log of Nginx, not a Mendix log. The Nginx Log Analyzer reads it, on its Error tab.';
+    if (format === 'unknown') return 'No line of this file is a Mendix log record. The log tools read the Studio Pro console export (CSV), logs of Mendix Cloud, on-premises and Kubernetes (plain or JSON), and Grafana exports.';
+    return '';
   }
 
   // A record's timestamp -> epoch ms, for every log tool (one reader, as there is one
@@ -530,4 +565,5 @@
   // a Worker, and (via global.self = global) the Node process during tests.
   self.createMendixLogParser = createMendixLogParser;
   self.mtTsToMs = mtTsToMs;
+  self.mtLogUnread = mtLogUnread;
 })();
